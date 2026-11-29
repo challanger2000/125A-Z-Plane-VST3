@@ -12,6 +12,12 @@ The public repository and public CI must contain only material cleared for publi
 
 Keep DSP independent of the host wrapper. Preserve measured arithmetic for normal signals; verify rate-dependent filter mapping, stability, stereo state isolation, automation/partition invariance, recall, failed asset loading and realtime callback deadlines. Compare against original routines and ultimately the original application. Use the 125A Test Lab and Steinberg Validator, plus actual Studio Pro acceptance. A scoped research pass is not a product pass.
 
+## Development milestone P002 (2026-11-29)
+
+The five previously open dynamic coefficient generators, including the Morph Designer, are reconstructed in the private C++ core. Direct comparisons with the pinned original module: 65,536 generator cases, 5,542,760 active coefficient words, zero mismatches; 259,588 PCM samples per scalar/SSE oracle, zero differences or nonfinite results. Release CTest 11/11, three detecting negative controls, and an instrumented local C++ UBSan check. All 55 filter types now have scoped original-reference core evidence, not complete product-level fidelity. P001 is preserved as historical evidence.
+
+Still open: original user-facing control and special-filter semantics, dynamic transitions, full stability and realtime coverage, integration and native Windows/DAW validation, distribution clearance. No GitHub Actions triggered. Private P002 source/evidence remain outside public Git/CI.
+
 ## Development milestone P001 (2026-11-29)
 
 The private host-independent C++ core has been implemented and compiled locally in Release mode. The original filter catalog and four native table sample rates have been identified. Scoped scalar/SIMD reference comparisons for the fixed-table paths, a detecting negative mutation, and stereo/transition safety checks have passed. The private core test suite reports 7/7. This is not a full product audit.
