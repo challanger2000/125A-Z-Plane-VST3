@@ -1,0 +1,37 @@
+name: P003 Windows JUCE host
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['CMakeLists.txt', 'host/**', '.github/workflows/p003-host.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure pinned JUCE
+        run: cmake -S . -B build -A x64
+      - name: Build host adapter
+        run: cmake --build build --config Release --target ZPlane_VST3 --parallel 2
+      - name: Verify host-only artifact
+        shell: pwsh
+        run: |
+          $b = Get-ChildItem build -Directory -Recurse -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          if (!$b) { throw 'VST3 bundle missing' }
+          $f = Join-Path $b.FullName 'Contents/x86_64-win/125A Z-Plane.vst3'
+          if (!(Test-Path -LiteralPath $f -PathType Leaf)) { throw 'Inner module missing' }
+          $a=[IO.File]::ReadAllBytes($f)
+          if ($a[0] -ne 77 -or $a[1] -ne 90) { throw 'Invalid PE' }
+          $pe=[BitConverter]::ToInt32($a,60)
+          if ([BitConverter]::ToUInt16($a,$pe+4) -ne 0x8664) { throw 'Not x64' }
+          New-Item -ItemType Directory -Force artifact | Out-Null
+          Copy-Item -LiteralPath $b.FullName -Destination artifact -Recurse
+          'HOST ADAPTER ONLY. NO DSP. NOT A USABLE PRODUCT.' | Set-Content artifact/NOT-A-RELEASE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: P003-Windows-Host-Only-NOT-A-RELEASE
+          path: artifact/
+          retention-days: 7
+          if-no-files-found: error
