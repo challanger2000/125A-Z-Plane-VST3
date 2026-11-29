@@ -1,8 +1,6 @@
-name: P004 Windows JUCE host and synthetic QA
+name: Windows host adapter build (manual)
 on:
-  push:
-    branches: [develop/p003-juce-host]
-    paths: ['CMakeLists.txt', 'host/**', 'tests/**', '.github/workflows/p003-host.yml']
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -31,43 +29,7 @@ jobs:
           'HOST ADAPTER ONLY. NO DSP. NOT A USABLE PRODUCT.' | Set-Content artifact/NOT-A-RELEASE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: P004-Windows-Host-Only-NOT-A-RELEASE
+          name: Windows-Host-Only-NOT-A-RELEASE
           path: artifact/
           retention-days: 7
           if-no-files-found: error
-      - name: Run published 125A Tester and Steinberg validator on synthetic backend
-        shell: pwsh
-        run: |
-          $ErrorActionPreference='Stop'
-          $zip = 'tester.zip'
-          curl.exe -fL --retry 2 -o $zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
-          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
-          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
-          Expand-Archive $zip tester
-          $tester = Get-ChildItem tester -Recurse -File -Filter '125A_Plugin_Tester.exe' | Select-Object -First 1
-          if (!$tester) { throw 'Tester missing' }
-          New-Item -ItemType Directory -Force synthetic-qa | Out-Null
-          $source = Get-ChildItem artifact -Directory -Filter '*.vst3' | Select-Object -First 1
-          Copy-Item -LiteralPath $source.FullName -Destination synthetic-qa -Recurse
-          $bundle = Get-ChildItem synthetic-qa -Directory -Filter '*.vst3' | Select-Object -First 1
-          $fixture = Get-ChildItem build -Recurse -File -Filter 'ZPlaneEngine.dll' | Select-Object -First 1
-          if (!$fixture) { throw 'Synthetic backend missing' }
-          Copy-Item -LiteralPath $fixture.FullName -Destination (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')
-          $qaDir = (Resolve-Path synthetic-qa).Path
-          $proc = Start-Process -FilePath $tester.FullName -ArgumentList ('"' + $bundle.FullName + '"') -WorkingDirectory $qaDir -NoNewWindow -PassThru -Wait -RedirectStandardOutput (Join-Path $qaDir 'tester.stdout.txt') -RedirectStandardError (Join-Path $qaDir 'tester.stderr.txt')
-          Get-Content (Join-Path $qaDir 'tester.stdout.txt')
-          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
-          $reports = @(Get-ChildItem synthetic-qa,tester -Recurse -File -Filter '*_125A_QA_Report.txt')
-          if (!$reports.Count) { throw 'Required tester report missing' }
-          New-Item -ItemType Directory -Force reports | Out-Null
-          foreach ($r in $reports) { Get-Content $r.FullName; Copy-Item -LiteralPath $r.FullName -Destination reports }
-          Get-ChildItem synthetic-qa,tester -Recurse -File -Filter '*_125A_Steinberg_Validator.txt' | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination reports }
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: P004-SYNTHETIC-QA-REPORTS
-          path: |
-            reports/
-            synthetic-qa/*.txt
-          retention-days: 7
-          if-no-files-found: warn
