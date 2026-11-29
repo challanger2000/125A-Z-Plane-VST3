@@ -22,3 +22,7 @@ target_sources(ZPlane PRIVATE host/Plugin.cpp)
 target_compile_features(ZPlane PRIVATE cxx_std_23)
 target_compile_definitions(ZPlane PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 NOMINMAX WIN32_LEAN_AND_MEAN)
 target_link_libraries(ZPlane PRIVATE juce::juce_audio_processors juce::juce_gui_basics juce::juce_recommended_config_flags)
+
+add_library(ZPlaneSyntheticFixture SHARED tests/SyntheticBackend.cpp)
+target_compile_features(ZPlaneSyntheticFixture PRIVATE cxx_std_20)
+set_target_properties(ZPlaneSyntheticFixture PROPERTIES OUTPUT_NAME "ZPlaneEngine")

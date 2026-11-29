@@ -128,42 +128,129 @@ public:
         if(bytes<=0||bytes>1024*1024)return;
         if(auto xml=getXmlFromBinary(data,bytes)){auto state=juce::ValueTree::fromXml(*xml);if(state.hasType(params.state.getType()))params.replaceState(state);}
     }
+    juce::AudioProcessorValueTreeState& parameters() noexcept{return params;}
+    const std::vector<Spec>& parameterSpecs()const noexcept{return definitions;}
     int status()const noexcept{return statusCode.load();}
     double rate()const noexcept{return displayRate.load();}
     double response(const ZPControls& p,double hz,double sr)const noexcept{return backend.api?backend.api->response(&p,hz,sr):-1.;}
 };
+class ParamControl final:public juce::Component {
+    juce::Slider slider;
+    juce::Label label;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+public:
+    ParamControl(Processor& p,const Spec& d,bool rotary){
+        label.setText(d.label.replace("Section ","S"),juce::dontSendNotification);
+        label.setJustificationType(juce::Justification::centred);
+        label.setFont(juce::Font(12.f));
+        label.setColour(juce::Label::textColourId,juce::Colour(0xffc7d1dc));
+        addAndMakeVisible(label);addAndMakeVisible(slider);
+        const bool dense=d.id.startsWith("designer");
+        slider.setSliderStyle(dense?juce::Slider::LinearHorizontal:(rotary?juce::Slider::RotaryHorizontalVerticalDrag:juce::Slider::LinearVertical));
+        slider.setTextBoxStyle(dense?juce::Slider::TextBoxRight:juce::Slider::TextBoxBelow,false,dense?38:64,20);
+        slider.setDoubleClickReturnValue(true,d.initial,juce::ModifierKeys::ctrlModifier);
+        slider.setName(d.label);
+        slider.setTooltip(d.label+" — double click or Ctrl-click to reset");
+        attachment=std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.parameters(),d.id,slider);
+    }
+    void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(20));slider.setBounds(b.reduced(2));}
+    void title(const juce::String& s){label.setText(s,juce::dontSendNotification);}
+};
 class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     Processor& proc;
-    juce::GenericAudioProcessorEditor controls;
-    juce::Viewport viewport;
-public:
-    Editor(Processor& p):AudioProcessorEditor(p),proc(p),controls(p){
-        addAndMakeVisible(viewport);viewport.setViewedComponent(&controls,false);viewport.setScrollBarsShown(true,false);
-        setResizable(true,true);setResizeLimits(540,480,1200,1000);setSize(800,720);startTimerHz(15);
+    juce::LookAndFeel_V4 look;
+    juce::ComboBox selector;
+    juce::ToggleButton bypassButton{"BYPASS"};
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> selectorAttachment;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAttachment;
+    juce::TabbedComponent tabs{juce::TabbedButtonBar::TabsAtTop};
+    juce::Component mainPage,programPage;
+    std::vector<std::unique_ptr<ParamControl>> controls;
+    juce::TooltipWindow tips{this,600};
+    unsigned shownFilter=999;
+    void updateProgramControls(){
+        const auto f=proc.controls().filter;
+        if(f==shownFilter)return;shownFilter=f;
+        const bool dual=f>=18&&f<=20, shelf=f==21, designer=f==22;
+        const char* dualNames[]={"A Freq 1","B Freq 1","Q 1","A Freq 2","B Freq 2","Q 2"};
+        const char* shelfNames[]={"A Freq","A Width","A Gain","B Freq","B Width","B Gain"};
+        for(unsigned i=0;i<6;++i){controls[16+i]->setEnabled(dual||shelf);controls[16+i]->title(shelf?shelfNames[i]:dualNames[i]);}
+        for(unsigned i=22;i<52;++i)controls[i]->setEnabled(designer);
     }
-    ~Editor()override{stopTimer();viewport.setViewedComponent(nullptr,false);}
-    void resized()override{viewport.setBounds(getLocalBounds().withTrimmedTop(220));controls.setSize(juce::jmax(500,viewport.getWidth()-18),controls.getHeight());}
-    void timerCallback()override{repaint(0,0,getWidth(),220);}
+public:
+    Editor(Processor& p):AudioProcessorEditor(p),proc(p){
+        look.setColour(juce::Slider::rotarySliderFillColourId,juce::Colour(0xff63c5c6));
+        look.setColour(juce::Slider::rotarySliderOutlineColourId,juce::Colour(0xff3d4854));
+        look.setColour(juce::Slider::thumbColourId,juce::Colour(0xffc6d5de));
+        look.setColour(juce::Slider::trackColourId,juce::Colour(0xff4aadb4));
+        look.setColour(juce::Slider::backgroundColourId,juce::Colour(0xff303840));
+        look.setColour(juce::Slider::textBoxBackgroundColourId,juce::Colour(0xff161c22));
+        look.setColour(juce::Slider::textBoxOutlineColourId,juce::Colour(0xff424a51));
+        look.setColour(juce::Slider::textBoxTextColourId,juce::Colour(0xffe6edf2));
+        look.setColour(juce::ComboBox::backgroundColourId,juce::Colour(0xff242e36));
+        look.setColour(juce::ComboBox::textColourId,juce::Colour(0xffe6edf2));
+        setLookAndFeel(&look);
+        auto* choices=dynamic_cast<juce::AudioParameterChoice*>(proc.parameters().getParameter("filter"));
+        if(choices)for(int i=0;i<choices->choices.size();++i)selector.addItem(choices->choices[i],i+1);
+        selector.setName("Filter");
+        addAndMakeVisible(selector);addAndMakeVisible(bypassButton);
+        selectorAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(proc.parameters(),"filter",selector);
+        bypassAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(proc.parameters(),"bypass",bypassButton);
+        const auto& specs=proc.parameterSpecs();
+        for(unsigned i=0;i<specs.size();++i){
+            auto c=std::make_unique<ParamControl>(proc,specs[i],i<8||i<22);
+            (i<16?mainPage:programPage).addAndMakeVisible(*c);controls.push_back(std::move(c));
+        }
+        tabs.addTab("FILTER & MODULATION",juce::Colour(0xff1d242b),&mainPage,false);
+        tabs.addTab("PROGRAMMABLE FILTERS",juce::Colour(0xff1d242b),&programPage,false);
+        addAndMakeVisible(tabs);
+        setResizable(true,true);setResizeLimits(800,650,1600,1300);getConstrainer()->setFixedAspectRatio(1000./820.);
+        setSize(1000,820);updateProgramControls();startTimerHz(15);
+    }
+    ~Editor()override{stopTimer();tabs.clearTabs();setLookAndFeel(nullptr);}
+    void resized()override{
+        const int w=getWidth(),h=getHeight(),displayHeight=int(h*.29);
+        selector.setBounds(16,54,w-158,32);bypassButton.setBounds(w-127,54,112,32);
+        tabs.setBounds(12,displayHeight+102,w-24,h-displayHeight-116);
+        auto arrange=[&](juce::Component& page,unsigned first,unsigned count,int y,int ht){
+            const int width=page.getWidth();for(unsigned i=0;i<count;++i){int x0=int(i)*width/int(count),x1=int(i+1)*width/int(count);controls[first+i]->setBounds(x0+3,y,x1-x0-6,ht);}
+        };
+        const int mh=mainPage.getHeight();
+        arrange(mainPage,0,8,2,mh*49/100);arrange(mainPage,8,8,mh*50/100,mh*49/100);
+        const int ph=programPage.getHeight();
+        arrange(programPage,16,6,0,ph/3);
+        // Six designer sections, each with a row of five controls, on a 6-column grid.
+        const int pw=programPage.getWidth();
+        for(unsigned s=0;s<6;++s){int x0=int(s)*pw/6,x1=int(s+1)*pw/6;for(unsigned j=0;j<5;++j){
+            int yy=ph/3+int(j)*(ph-ph/3)/5,yn=ph/3+int(j+1)*(ph-ph/3)/5;
+            controls[22+s*5+j]->setBounds(x0+2,yy,x1-x0-4,yn-yy);
+        }}
+    }
+    void timerCallback()override{updateProgramControls();repaint(0,0,getWidth(),int(getHeight()*.29)+100);}
     void paint(juce::Graphics& g)override{
         g.fillAll(juce::Colour(0xff171b21));
-        g.setColour(juce::Colours::white);g.setFont(22.f);g.drawText("125A Z-Plane",16,10,getWidth()-32,30,juce::Justification::centredLeft);
+        g.setColour(juce::Colour(0xffe0e8ed));g.setFont(26.f);g.drawText("125A Z-PLANE",16,10,getWidth()-32,32,juce::Justification::centredLeft);
         const int s=proc.status();const auto label=s==-1?"Private DSP module missing":s==-2?"Unsupported sample rate / initialization failed":s==-3?"DSP input or processing fault":s==2?"DSP active":"DSP not prepared";
-        g.setColour(s<0?juce::Colours::orange:juce::Colours::lightgrey);g.setFont(13.f);g.drawText(label,16,42,getWidth()-32,20,juce::Justification::centredLeft);
-        juce::Rectangle<float> area(16,68,float(getWidth()-32),140);
+        g.setColour(s<0?juce::Colours::orange:juce::Colours::lightgrey);g.setFont(12.f);g.drawText(label,16,88,getWidth()-32,16,juce::Justification::centredLeft);
+        juce::Rectangle<float> area(16,110,float(getWidth()-32),float(int(getHeight()*.29)-16));
         g.setColour(juce::Colour(0xff0c1016));g.fillRoundedRectangle(area,4.f);
-        if(s<0||proc.rate()<=0)return;
-        auto p=proc.controls();const double sr=proc.rate();const double maxHz=std::min(20000.,sr*.49);if(maxHz<=20.)return;
-        juce::Path path;bool started=false;
+        auto plot=area.reduced(34.f,16.f);plot.removeFromBottom(10.f);
+        const double sr=proc.rate(),maxHz=std::min(20000.,sr*.49);if(s<0||maxHz<=20.)return;
+        auto fx=[&](double hz){return plot.getX()+plot.getWidth()*float(std::log(hz/20.)/std::log(maxHz/20.));};
+        auto fy=[&](double db){return plot.getBottom()-plot.getHeight()*float((db+48.)/72.);};
+        g.setFont(10.f);
+        for(double db:{-48.,-36.,-24.,-12.,0.,12.,24.}){g.setColour(juce::Colour(db==0?0xff52616d:0xff27343e));g.drawHorizontalLine(int(fy(db)),plot.getX(),plot.getRight());g.setColour(juce::Colours::lightgrey);g.drawText(juce::String(int(db)),int(area.getX()),int(fy(db))-7,30,14,juce::Justification::centredRight);}
+        for(double hz:{20.,50.,100.,200.,500.,1000.,2000.,5000.,10000.,20000.})if(hz<=maxHz){float x=fx(hz);g.setColour(juce::Colour(0xff27343e));g.drawVerticalLine(int(x),plot.getY(),plot.getBottom());g.setColour(juce::Colours::lightgrey);g.drawText(hz>=1000?juce::String(hz/1000.,0)+"k":juce::String(int(hz)),int(x)-17,int(plot.getBottom())+1,34,13,juce::Justification::centred);}
+        auto p=proc.controls();juce::Path path;bool started=false;
         for(int i=0;i<=200;++i){
             const double hz=20.*std::pow(maxHz/20.,double(i)/200.);
             const double amp=proc.response(p,hz,sr);
             if(!std::isfinite(amp)||amp<0){started=false;continue;}
             const double db=std::clamp(20.*std::log10(std::max(amp,1e-8)),-48.,24.);
-            const float x=area.getX()+area.getWidth()*float(i)/200.f,y=area.getBottom()-area.getHeight()*float((db+48.)/72.);
-            if(started)path.lineTo(x,y);else{path.startNewSubPath(x,y);started=true;}
+            if(started)path.lineTo(fx(hz),fy(db));else{path.startNewSubPath(fx(hz),fy(db));started=true;}
         }
-        g.setColour(juce::Colour(0xff54c7ce));g.strokePath(path,juce::PathStrokeType(2.f));
-        g.setColour(juce::Colours::lightgrey);g.setFont(11.f);g.drawText("STATIC FILTER RESPONSE · 20 Hz – 20 kHz",area.toNearestInt().reduced(8),juce::Justification::bottomLeft);
+        g.setColour(juce::Colour(0xff63c5c6));g.strokePath(path,juce::PathStrokeType(2.f));
+        g.setColour(juce::Colours::lightgrey);g.drawText("STATIC TARGET RESPONSE",area.toNearestInt().reduced(8),juce::Justification::topRight);
     }
 };
 juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
