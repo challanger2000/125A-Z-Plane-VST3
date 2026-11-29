@@ -1,0 +1,19 @@
+# Local licensed source assets and private research: never commit
+/private/
+/research-private/
+/evidence-private/
+/local/
+/build*/
+/out/
+*.exe
+*.dll
+*.bin
+*.zip
+*.vst3
+*.wav
+*.sf2
+*.sbk
+*.gpr
+*.rep/
+*.user
+.vs/
