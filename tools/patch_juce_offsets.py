@@ -7,9 +7,11 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P006_OFFSET_SCHEDULE"
+marker="// 125A_P007_LINEAR_SCHEDULE"
 if marker in s:
-    print("P006 patch already applied");sys.exit(0)
+    print("P007 patch already applied");sys.exit(0)
+if "// 125A_P006_OFFSET_SCHEDULE" in s:
+    raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
     if s.count(a)!=1: raise SystemExit("P006 source anchor mismatch: "+a[:80])
@@ -17,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P006_OFFSET_SCHEDULE — step-event delivery at explicit host offsets.
+    // 125A_P007_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -25,7 +27,8 @@ code=r"""
             Vst::IParamValueQueue* queue = nullptr;
             AudioProcessorParameter* param = nullptr;
             Steinberg::int32 count = 0, index = 0, offset = 0;
-            double value = 0;
+            Steinberg::int32 previousOffset = -1;
+            double previousValue = 0, value = 0;
         };
         Cursor cursors[128] {};
         int used = 0;
@@ -50,6 +53,7 @@ code=r"""
                 c.queue = queue;
                 c.param = owner.comPluginInstance->getParamForVSTParamID (id);
                 c.count = count;
+                c.previousValue = c.param != nullptr ? double (c.param->getValue()) : 0.0;
                 Steinberg::int32 previous = -1;
                 for (int i = 0; i < count; ++i)
                 {
@@ -72,25 +76,54 @@ code=r"""
             for (int i = 0; i < used; ++i)
             {
                 auto& c = cursors[i];
-                if (c.index < c.count && c.offset == position)
+                if (c.index >= c.count) continue;
+                if (c.offset < position) return false;
+                if (c.offset == position)
                 {
                     if (c.param != nullptr)
                         setValueAndNotifyIfChanged (*c.param, (float) c.value);
+                    c.previousOffset = c.offset;
+                    c.previousValue = c.value;
                     ++c.index;
                     if (c.index < c.count
                         && c.queue->getPoint (c.index, c.offset, c.value) != kResultTrue)
                         return false;
                 }
+                else if (c.param != nullptr && c.previousValue != c.value)
+                {
+                    const auto t = double (position - c.previousOffset) / double (c.offset - c.previousOffset);
+                    const auto y = c.previousValue + t * (c.value - c.previousValue);
+                    setValueAndNotifyIfChanged (*c.param, (float) y);
+                }
             }
             return true;
         }
-        int nextOffset (int frames) const
+        int nextOffset (int position, int frames) const
         {
             auto next = frames;
             for (int i = 0; i < used; ++i)
-                if (cursors[i].index < cursors[i].count)
-                    next = jmin (next, (int) cursors[i].offset);
+            {
+                const auto& c = cursors[i];
+                if (c.index < c.count)
+                {
+                    next = jmin (next, (int) c.offset);
+                    if (c.param != nullptr && c.previousValue != c.value)
+                        next = jmin (next, position + 1);
+                }
+            }
             return next;
+        }
+        bool finishSuspended()
+        {
+            for (int i = 0; i < used; ++i)
+            {
+                auto& c = cursors[i];
+                Steinberg::int32 offset = 0;
+                double value = 0;
+                if (c.queue->getPoint (c.count - 1, offset, value) != kResultTrue) return false;
+                if (c.param != nullptr) setValueAndNotifyIfChanged (*c.param, (float) value);
+            }
+            return true;
         }
     };
 
@@ -131,7 +164,7 @@ replace_once("""                if (pluginInstance->getBypassParameter() == null
                     while (position < frames)
                     {
                         if (! schedule.deliver (position)) return false;
-                        const int end = schedule.nextOffset (frames);
+                        const int end = schedule.nextOffset (position, frames);
                         if (end <= position || end > frames) return false;
                         // JUCE's externally-backed AudioBuffer uses 32 inline channel
                         // pointers. Our maximum two channels cannot allocate here.
@@ -158,5 +191,13 @@ replace_once("""            jassert (midiBuffer.getNumEvents() <= numMidiEventsC
 
     //==============================================================================
     Steinberg::uint32 PLUGIN_API getProcessContextRequirements() override""")
+replace_once("""            if (pluginInstance->isSuspended())
+            {
+                buffer.clear();
+            }""","""            if (pluginInstance->isSuspended())
+            {
+                buffer.clear();
+                if (! schedule.finishSuspended()) return false;
+            }""")
 p.write_text(s,encoding="utf-8")
-print("P006 pinned JUCE offset patch applied")
+print("P007 pinned JUCE linear automation patch applied")

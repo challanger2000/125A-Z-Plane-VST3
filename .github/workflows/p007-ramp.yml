@@ -1,0 +1,78 @@
+name: P007 Windows linear automation and regression
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p007-ramp.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  automation:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned P006 step-only negative control
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46323272285 --repo challanger2000/125A-Z-Plane-VST3 --name P006-HOST-AND-OFFSET-EVIDENCE-NOT-A-RELEASE --dir old-host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build patched JUCE adapter and synthetic fixture
+        run: |
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ZPlane_VST3 ZPlaneSyntheticFixture --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build independent Steinberg SDK native oracle
+        run: |
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target OffsetOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compare exact stereo PCM and original wrapper negative control
+        shell: pwsh
+        run: |
+          $old = Get-ChildItem old-host -Recurse -Directory -Filter '*.vst3' | Select-Object -First 1
+          $new = Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $fixture = Get-ChildItem build -Recurse -File -Filter ZPlaneEngine.dll | Select-Object -First 1
+          $oracle = Get-ChildItem oracle-build -Recurse -File -Filter OffsetOracle.exe | Select-Object -First 1
+          if (!$old -or !$new -or !$fixture -or !$oracle) { throw 'Required native inputs missing' }
+          New-Item -ItemType Directory -Force host-artifact | Out-Null
+          Copy-Item -LiteralPath $new.FullName -Destination host-artifact -Recurse
+          'HOST ONLY. NO ORIGINAL DSP. NOT A RELEASE.' | Set-Content host-artifact/NOT-A-RELEASE.txt
+          foreach ($b in @($old,$new)) {
+            Copy-Item $fixture.FullName (Join-Path $b.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')
+          }
+          & $oracle.FullName $old.FullName $new.FullName 2>&1 | Tee-Object offset-results.txt
+          if ($LASTEXITCODE -ne 0) { throw "Native offset regression failed: $LASTEXITCODE" }
+      - name: Run pinned portable tester on the new synthetic-backed VST3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $tester=Get-ChildItem tester -Recurse -File -Filter 125A_Plugin_Tester.exe | Select-Object -First 1
+          $bundle=Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          New-Item -ItemType Directory -Force reports | Out-Null
+          [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path reports).Path,'Process')
+          $proc=Start-Process -FilePath $tester.FullName -ArgumentList @('--portable-test',('"' + $bundle.FullName + '"')) -PassThru
+          if (!$proc.WaitForExit(720000)) { taskkill.exe /PID $proc.Id /T /F; throw 'Headless tester timed out' }
+          Get-ChildItem reports -Recurse -File | ForEach-Object { if ($_.Extension -eq '.txt') { Get-Content $_.FullName } }
+          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
+          $qa=@(Get-ChildItem reports -Recurse -File -Filter '*_125A_QA_Report.txt')
+          $val=@(Get-ChildItem reports -Recurse -File -Filter '*_125A_Steinberg_Validator.txt')
+          if ($qa.Count -ne 1 -or $val.Count -ne 1) { throw 'Incomplete tester evidence' }
+          if (!(Select-String -Path $qa[0].FullName -Pattern 'RESULT: [1-9][0-9]* PASS / [0-9]+ WARNING / 0 FAIL')) { throw 'QA report did not establish zero failures' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P007-HOST-AND-OFFSET-EVIDENCE-NOT-A-RELEASE
+          path: |
+            host-artifact/
+            offset-results.txt
+            reports/
+          if-no-files-found: warn
+          retention-days: 7
