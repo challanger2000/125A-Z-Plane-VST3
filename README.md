@@ -12,6 +12,12 @@ The public repository and public CI must contain only material cleared for publi
 
 Keep DSP independent of the host wrapper. Preserve measured arithmetic for normal signals; verify rate-dependent filter mapping, stability, stereo state isolation, automation/partition invariance, recall, failed asset loading and realtime callback deadlines. Compare against original routines and ultimately the original application. Use the 125A Test Lab and Steinberg Validator, plus actual Studio Pro acceptance. A scoped research pass is not a product pass.
 
+## Development milestone P001 (2026-11-29)
+
+The private host-independent C++ core has been implemented and compiled locally in Release mode. The original filter catalog and four native table sample rates have been identified. Scoped scalar/SIMD reference comparisons for the fixed-table paths, a detecting negative mutation, and stereo/transition safety checks have passed. The private core test suite reports 7/7. This is not a full product audit.
+
+The five remaining dynamic coefficient generators and complete special-filter/control semantics remain open. No native Windows VST3 has been built or validated. JUCE is not installed in the current local research environment, and dependency retrieval was unavailable there. No GitHub Actions run was triggered. Original-derived implementation and evidence are retained in the private research workspace, not this public repository.
+
 ## Mandatory reading checkpoint (2026-11-29)
 
 Engineering revision `eb2a10c130db7d3b5ab17d418a47716baa76789e` (challanger2000/125A-Engineering). All entries below were inspected in full from actual source; full means beginning to EOF, not a summary.
