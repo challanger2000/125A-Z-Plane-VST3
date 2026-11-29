@@ -1,0 +1,73 @@
+name: P005 isolated Windows QA retry (no product rebuild)
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p005-qa.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qa:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact successful P004 host artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh run download 46319028259 --repo challanger2000/125A-Z-Plane-VST3 --name P004-Windows-Host-Only-NOT-A-RELEASE --dir host-artifact
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned P004 artifact retrieval failed' }
+          $bundle=Get-ChildItem host-artifact -Directory -Filter '*.vst3' | Select-Object -First 1
+          if (!$bundle) { throw 'Host bundle missing' }
+          Get-FileHash (Join-Path $bundle.FullName 'Contents/x86_64-win/125A Z-Plane.vst3')
+          if (Test-Path (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')) { throw 'Unexpected DSP payload' }
+      - name: Build only the synthetic test DLL
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run bounded portable tester with correct headless switch
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $tester=Get-ChildItem tester -Recurse -File -Filter '125A_Plugin_Tester.exe' | Select-Object -First 1
+          if (!$tester) { throw 'Portable tester missing' }
+          Get-ChildItem tester -Recurse -File | Select-Object FullName,Length | Format-Table
+          $bundle=Get-ChildItem host-artifact -Directory -Filter '*.vst3' | Select-Object -First 1
+          Copy-Item fixture-build/Release/ZPlaneEngine.dll (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')
+          New-Item -ItemType Directory -Force negative,reports | Out-Null
+          function Run-Portable([string]$target,[int]$seconds,[string]$reportDir) {
+            [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path $reportDir).Path,'Process')
+            $proc=Start-Process -FilePath $tester.FullName -ArgumentList @('--portable-test',('"' + $target + '"')) -PassThru
+            if (!$proc.WaitForExit($seconds*1000)) {
+              taskkill.exe /PID $proc.Id /T /F
+              throw "Headless tester timed out after $seconds seconds"
+            }
+            return $proc.ExitCode
+          }
+          $bad=Run-Portable (Join-Path (Resolve-Path negative).Path 'absent.vst3') 20 'negative'
+          if ($bad -eq 0) { throw 'Negative missing-file control incorrectly succeeded' }
+          Write-Host "Negative control exit: $bad"
+          $result=Run-Portable $bundle.FullName 720 'reports'
+          Write-Host "Portable test exit: $result"
+          Get-ChildItem reports -Recurse -File | ForEach-Object { Write-Host $_.FullName; if ($_.Extension -eq '.txt') { Get-Content $_.FullName } }
+          $qa=@(Get-ChildItem reports -Recurse -File -Filter '*_125A_QA_Report.txt')
+          $val=@(Get-ChildItem reports -Recurse -File -Filter '*_125A_Steinberg_Validator.txt')
+          if ($result -ne 0 -or $qa.Count -ne 1 -or $val.Count -ne 1) { throw 'Tester failure or incomplete evidence' }
+          if (!(Select-String -Path $qa[0].FullName -Pattern 'RESULT: [1-9][0-9]* PASS / [0-9]+ WARNING / 0 FAIL')) { throw 'QA report did not establish zero failures' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P005-SYNTHETIC-QA-REPORTS
+          path: |
+            reports/
+            negative/
+          retention-days: 7
+          if-no-files-found: warn

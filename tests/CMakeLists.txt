@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.24)
+project(ZPlaneSyntheticQA LANGUAGES CXX)
+add_library(ZPlaneSyntheticFixture SHARED SyntheticBackend.cpp)
+target_compile_features(ZPlaneSyntheticFixture PRIVATE cxx_std_20)
+set_target_properties(ZPlaneSyntheticFixture PROPERTIES OUTPUT_NAME "ZPlaneEngine")
