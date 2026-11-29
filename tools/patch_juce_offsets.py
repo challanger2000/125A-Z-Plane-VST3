@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P007_LINEAR_SCHEDULE"
+marker="// 125A_P008_LINEAR_SCHEDULE"
 if marker in s:
-    print("P007 patch already applied");sys.exit(0)
-if "// 125A_P006_OFFSET_SCHEDULE" in s:
+    print("P008 patch already applied");sys.exit(0)
+if "// 125A_P006_OFFSET_SCHEDULE" in s or "// 125A_P007_LINEAR_SCHEDULE" in s:
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P007_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P008_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -199,5 +199,66 @@ replace_once("""            if (pluginInstance->isSuspended())
                 buffer.clear();
                 if (! schedule.finishSuspended()) return false;
             }""")
+# P008: bounded, truthful state reader for the product's own bypass parameter.
+replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\n\nusing namespace Steinberg;")
+start=s.index("    void setStateInformation (const void* data, int sizeAsInt)\n")
+end=s.index("    //==============================================================================\n",start)
+s=s[:start]+r"""    bool setStateInformation (const void* data, int sizeAsInt)
+    {
+        if (data == nullptr || sizeAsInt <= 0 || sizeAsInt > 1024 * 1024)
+            return false;
+        bool unusedState = false;
+        auto& flagToSet = juceVST3EditController != nullptr ? juceVST3EditController->inSetState : unusedState;
+        const ScopedValueSetter<bool> scope (flagToSet, true);
+        auto size = (size_t) sizeAsInt;
+        const auto* buffer = static_cast<const char*> (data);
+        const auto magicSize = std::strlen (kJucePrivateDataIdentifier);
+        if (size >= magicSize && std::memcmp (buffer + size - magicSize, kJucePrivateDataIdentifier, magicSize) == 0)
+        {
+            // This effect has a real bypass parameter, so JUCE's own trailer must be empty.
+            // Reject forged length fields before subtracting or dereferencing them.
+            if (size < magicSize + 2 * sizeof (uint64)) return false;
+            uint64 privateSize = 0, reserved = 0;
+            std::memcpy (&privateSize, buffer + size - magicSize - sizeof (uint64), sizeof (uint64));
+            std::memcpy (&reserved, buffer + size - magicSize - 2 * sizeof (uint64), sizeof (uint64));
+            if (privateSize != 0 || reserved != 0) return false;
+            size -= magicSize + 2 * sizeof (uint64);
+        }
+        return size > 0 && zpRestoreValidatedState (*pluginInstance, data, static_cast<int> (size));
+    }
+
+"""+s[end:]
+# Use one bounded stream reader for both sizeable and unknown streams. It
+# handles short reads at the correct offset and fails closed on malformed data.
+start=s.index("    bool readFromMemoryStream (IBStream* state)\n")
+end=s.index("    bool readVst2State (IBStream* state)\n",start)
+s=s[:start]+r"""    bool readFromMemoryStream (IBStream* state)
+    {
+        return readFromUnknownStream (state);
+    }
+
+    bool readFromUnknownStream (IBStream* state)
+    {
+        constexpr size_t limit = 1024 * 1024;
+        MemoryOutputStream allData;
+        char buffer[4096];
+        for (;;)
+        {
+            Steinberg::int32 bytesRead = 0;
+            const auto status = state->read (buffer, sizeof (buffer), &bytesRead);
+            if (bytesRead < 0 || bytesRead > (Steinberg::int32) sizeof (buffer)) return false;
+            if (status != kResultTrue && status != kResultFalse) return false;
+            if (bytesRead == 0) break;
+            if (allData.getDataSize() + (size_t) bytesRead > limit) return false;
+            if (! allData.write (buffer, (size_t) bytesRead)) return false;
+            if (status == kResultFalse) break;
+        }
+        const auto bytes = allData.getDataSize();
+        return bytes > 0 && setStateInformation (allData.getData(), (int) bytes);
+    }
+
+"""+s[end:]
+replace_once("            setStateInformation (vst2State->chunk.data(), (int) vst2State->chunk.size());\n            return true;", "            return setStateInformation (vst2State->chunk.data(), (int) vst2State->chunk.size());")
+replace_once("        if (seekToBeginningOfStream() && ! detail::PluginUtilities::getHostType().isFruityLoops() && readFromMemoryStream (state))\n            return kResultTrue;\n\n", "")
 p.write_text(s,encoding="utf-8")
-print("P007 pinned JUCE linear automation patch applied")
+print("P008 pinned JUCE automation and state patch applied")

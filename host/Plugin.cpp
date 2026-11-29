@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <algorithm>
 #include <vector>
+#include <charconv>
+#include <limits>
+#include <mutex>
 
 namespace {
 void moduleAnchor() {}
@@ -73,6 +76,10 @@ class Processor final:public juce::AudioProcessor {
     std::atomic<int> statusCode{0};
     std::atomic<double> displayRate{0};
     bool ready=false;
+    std::mutex restoreMutex;
+    std::atomic<uint64_t> restoreEpoch{0};
+    ZPControls lastAudioControls{};
+    static_assert(std::atomic<uint64_t>::is_always_lock_free);
 public:
     Processor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true).withOutput("Output",juce::AudioChannelSet::stereo(),true)),
        params(*this,nullptr,"ZPlaneState",layout()){
@@ -84,7 +91,7 @@ public:
     bool acceptsMidi() const override{return false;}
     bool producesMidi() const override{return false;}
     bool isMidiEffect() const override{return false;}
-    double getTailLengthSeconds() const override{return 5.;} // provisional; verify actual longest tail
+    double getTailLengthSeconds() const override{return std::numeric_limits<double>::infinity();} // IIR has no proven finite worst-case cutoff
     int getNumPrograms() override{return 1;}
     int getCurrentProgram() override{return 0;}
     void setCurrentProgram(int) override{}
@@ -108,14 +115,24 @@ public:
     void prepareToPlay(double rate,int)override{
         ready=false;displayRate.store(rate);
         if(!backend.api){statusCode.store(-1);return;}
-        auto p=controls();ready=backend.api->prepare(engine.data(),rate,&p)!=0;
+        auto p=controls();lastAudioControls=p;ready=backend.api->prepare(engine.data(),rate,&p)!=0;
         statusCode.store(ready?2:-2);
     }
     void releaseResources()override{ready=false;}
+    ZPControls audioControls(bool forced=false)noexcept{
+        const auto before=restoreEpoch.load(std::memory_order_acquire);
+        if((before&1u)==0){auto candidate=controls();if(restoreEpoch.load(std::memory_order_acquire)==before)lastAudioControls=candidate;}
+        auto p=lastAudioControls;if(forced)p.mix=0;return p;
+    }
+    void reset()override{
+        if(!ready||!backend.api)return;
+        auto p=audioControls();ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
+        statusCode.store(ready?2:-2);
+    }
     void run(juce::AudioBuffer<float>& b,bool forced)noexcept{
         juce::ScopedNoDenormals noDenormals;
         if(!ready||b.getNumChannels()!=2||b.getNumSamples()==0)return;
-        auto p=controls(forced);
+        auto p=audioControls(forced);
         if(!backend.api->process(engine.data(),b.getWritePointer(0),b.getWritePointer(1),unsigned(b.getNumSamples()),&p))statusCode.store(-3);
     }
     void processBlock(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,false);}
@@ -124,10 +141,45 @@ public:
     bool hasEditor()const override{return true;}
     juce::AudioProcessorEditor* createEditor()override;
     void getStateInformation(juce::MemoryBlock& b)override{if(auto xml=params.copyState().createXml())copyXmlToBinary(*xml,b);}
-    void setStateInformation(const void* data,int bytes)override{
-        if(bytes<=0||bytes>1024*1024)return;
-        if(auto xml=getXmlFromBinary(data,bytes)){auto state=juce::ValueTree::fromXml(*xml);if(state.hasType(params.state.getType()))params.replaceState(state);}
+    bool restoreState(const void* data,int bytes){
+        // Validate the complete legacy APVTS XML before changing any live parameter.
+        if(!data||bytes<9||bytes>1024*1024)return false;
+        const auto* raw=static_cast<const unsigned char*>(data);
+        if(juce::ByteOrder::littleEndianInt(raw)!=0x21324356u
+           ||juce::ByteOrder::littleEndianInt(raw+4)!=unsigned(bytes-9)||raw[bytes-1]!=0)return false;
+        auto xml=getXmlFromBinary(data,bytes);if(!xml)return false;
+        auto state=juce::ValueTree::fromXml(*xml);
+        if(!state.hasType("ZPlaneState")||state.getNumChildren()!=int(definitions.size()+2))return false;
+        std::array<bool,54> seen{};
+        for(const auto& child:state){
+            if(!child.hasType("PARAM")||child.getNumChildren()!=0||!child.hasProperty("id")||!child.hasProperty("value"))return false;
+            auto id=child.getProperty("id").toString();
+            size_t index=0;float low=0,high=0,interval=1;
+            if(id=="filter"){index=0;high=55;}
+            else if(id=="bypass"){index=1;high=1;}
+            else{
+                auto it=std::find_if(definitions.begin(),definitions.end(),[&](const Spec& d){return d.id==id;});
+                if(it==definitions.end())return false;
+                index=size_t(it-definitions.begin())+2;low=it->low;high=it->high;interval=it->interval;
+            }
+            if(index>=seen.size()||seen[index])return false;
+            const auto v=child.getProperty("value").toString().toStdString();float value=0;
+            const auto result=std::from_chars(v.data(),v.data()+v.size(),value);
+            if(result.ec!=std::errc{}||result.ptr!=v.data()+v.size()||!std::isfinite(value)||value<low||value>high)return false;
+            if(interval>0&&std::abs((value-low)/interval-std::round((value-low)/interval))>1.e-5f)return false;
+            seen[index]=true;
+        }
+        if(!std::all_of(seen.begin(),seen.end(),[](bool v){return v;}))return false;
+        const std::lock_guard<std::mutex> serial(restoreMutex);
+        struct Epoch {
+            std::atomic<uint64_t>& value;
+            explicit Epoch(std::atomic<uint64_t>& v):value(v){value.fetch_add(1,std::memory_order_acq_rel);}
+            ~Epoch(){value.fetch_add(1,std::memory_order_release);}
+        } transaction(restoreEpoch);
+        params.replaceState(state);
+        return true;
     }
+    void setStateInformation(const void* data,int bytes)override{(void)restoreState(data,bytes);}
     juce::AudioProcessorValueTreeState& parameters() noexcept{return params;}
     const std::vector<Spec>& parameterSpecs()const noexcept{return definitions;}
     int status()const noexcept{return statusCode.load();}
@@ -256,3 +308,9 @@ public:
 juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();}
+namespace juce {
+bool zpRestoreValidatedState(AudioProcessor& p,const void* bytes,int size){
+    auto* proc=dynamic_cast<Processor*>(&p);
+    return proc&&proc->restoreState(bytes,size);
+}
+}

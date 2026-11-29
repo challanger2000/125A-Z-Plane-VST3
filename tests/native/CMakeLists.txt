@@ -17,3 +17,7 @@ target_compile_definitions(Vst3WinModule PRIVATE NOMINMAX _CRT_SECURE_NO_WARNING
 add_executable(OffsetOracle OffsetOracle.cpp)
 target_link_libraries(OffsetOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
 target_compile_definitions(OffsetOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
+add_executable(StateOracle StateOracle.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp")
+target_link_libraries(StateOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
+target_compile_definitions(StateOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
