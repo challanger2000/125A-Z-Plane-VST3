@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""P006: narrow, pinned JUCE VST3 automation adaptation for this no-MIDI stereo effect."""
+import pathlib, subprocess, sys
+root=pathlib.Path(sys.argv[1])
+expected="29396c22c93392d6738e021b83196283d6e4d850"
+if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()!=expected:
+    raise SystemExit("Unreviewed JUCE revision")
+p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
+s=p.read_text(encoding="utf-8")
+marker="// 125A_P006_OFFSET_SCHEDULE"
+if marker in s:
+    print("P006 patch already applied");sys.exit(0)
+def replace_once(a,b):
+    global s
+    if s.count(a)!=1: raise SystemExit("P006 source anchor mismatch: "+a[:80])
+    s=s.replace(a,b,1)
+# A bounded queue cursor per parameter. Validate the entire immutable host queue
+# before delivering any point. No audio data allocation or queue sorting.
+code=r"""
+    // 125A_P006_OFFSET_SCHEDULE — step-event delivery at explicit host offsets.
+    struct OffsetSchedule
+    {
+        struct Cursor
+        {
+            Vst::IParamValueQueue* queue = nullptr;
+            AudioProcessorParameter* param = nullptr;
+            Steinberg::int32 count = 0, index = 0, offset = 0;
+            double value = 0;
+        };
+        Cursor cursors[128] {};
+        int used = 0;
+
+        bool initialise (Vst::IParameterChanges* changes, int frames, JuceVST3Component& owner)
+        {
+            if (frames < 0) return false;
+            if (changes == nullptr) return true;
+            const auto num = changes->getParameterCount();
+            if (num < 0 || num > 128) return false;
+            for (int q = 0; q < num; ++q)
+            {
+                auto* queue = changes->getParameterData (q);
+                if (queue == nullptr) return false;
+                const auto count = queue->getPointCount();
+                if (count < 0 || count > jmax (1, frames)) return false;
+                if (count == 0) continue;
+                const auto id = queue->getParameterId();
+                for (int k = 0; k < used; ++k)
+                    if (cursors[k].queue->getParameterId() == id) return false;
+                auto& c = cursors[used++];
+                c.queue = queue;
+                c.param = owner.comPluginInstance->getParamForVSTParamID (id);
+                c.count = count;
+                Steinberg::int32 previous = -1;
+                for (int i = 0; i < count; ++i)
+                {
+                    Steinberg::int32 offset = 0;
+                    double value = 0;
+                    if (queue->getPoint (i, offset, value) != kResultTrue
+                        || offset < 0 || offset >= jmax (1, frames)
+                        || offset <= previous || !std::isfinite (value) || value < 0 || value > 1)
+                        return false;
+                    previous = offset;
+                    if (i == 0) { c.offset = offset; c.value = value; }
+                }
+            }
+            return true;
+        }
+
+        // All queues have been validated above, and are immutable during process().
+        bool deliver (int position)
+        {
+            for (int i = 0; i < used; ++i)
+            {
+                auto& c = cursors[i];
+                if (c.index < c.count && c.offset == position)
+                {
+                    if (c.param != nullptr)
+                        setValueAndNotifyIfChanged (*c.param, (float) c.value);
+                    ++c.index;
+                    if (c.index < c.count
+                        && c.queue->getPoint (c.index, c.offset, c.value) != kResultTrue)
+                        return false;
+                }
+            }
+            return true;
+        }
+        int nextOffset (int frames) const
+        {
+            auto next = frames;
+            for (int i = 0; i < used; ++i)
+                if (cursors[i].index < cursors[i].count)
+                    next = jmin (next, (int) cursors[i].offset);
+            return next;
+        }
+    };
+
+"""
+replace_once("    tresult PLUGIN_API process (Vst::ProcessData& data) override\n",code+"    tresult PLUGIN_API process (Vst::ProcessData& data) override\n")
+replace_once("        if (data.inputParameterChanges != nullptr)\n            processParameterChanges (*data.inputParameterChanges);", """        OffsetSchedule schedule;
+        if (! schedule.initialise (data.inputParameterChanges, data.numSamples, *this))
+            return kResultFalse;
+        if (data.numSamples == 0 && ! schedule.deliver (0))
+            return kResultFalse;""")
+replace_once("            if      (processSetup.symbolicSampleSize == Vst::kSample32) processAudio<float>  (data);\n            else if (processSetup.symbolicSampleSize == Vst::kSample64) processAudio<double> (data);\n            else jassertfalse;", """            if (processSetup.symbolicSampleSize == Vst::kSample32)
+            {
+                if (! processAudio<float> (data, schedule)) return kResultFalse;
+            }
+            else if (processSetup.symbolicSampleSize == Vst::kSample64)
+            {
+                if (! processAudio<double> (data, schedule)) return kResultFalse;
+            }
+            else return kResultFalse;""")
+replace_once("    void processAudio (Vst::ProcessData& data)", "    bool processAudio (Vst::ProcessData& data, OffsetSchedule& schedule)")
+replace_once("""                if (pluginInstance->getBypassParameter() == nullptr && comPluginInstance->getBypassParameter()->getValue() >= 0.5f)
+                    pluginInstance->processBlockBypassed (buffer, midiBuffer);
+                else
+                    pluginInstance->processBlock (buffer, midiBuffer);""","""                // This patch is used ONLY for the fixed stereo, no-MIDI Z-Plane effect.
+                if (buffer.getNumChannels() > 2)
+                    return false;
+                if (buffer.getNumSamples() == 0 || schedule.used == 0)
+                {
+                    if (pluginInstance->getBypassParameter() == nullptr && comPluginInstance->getBypassParameter()->getValue() >= 0.5f)
+                        pluginInstance->processBlockBypassed (buffer, midiBuffer);
+                    else
+                        pluginInstance->processBlock (buffer, midiBuffer);
+                }
+                else
+                {
+                    int position = 0;
+                    const int frames = buffer.getNumSamples();
+                    while (position < frames)
+                    {
+                        if (! schedule.deliver (position)) return false;
+                        const int end = schedule.nextOffset (frames);
+                        if (end <= position || end > frames) return false;
+                        // JUCE's externally-backed AudioBuffer uses 32 inline channel
+                        // pointers. Our maximum two channels cannot allocate here.
+                        AudioBuffer<FloatType> slice (buffer.getArrayOfWritePointers(),
+                                                      buffer.getNumChannels(), position, end - position);
+                        if (pluginInstance->getBypassParameter() == nullptr && comPluginInstance->getBypassParameter()->getValue() >= 0.5f)
+                            pluginInstance->processBlockBypassed (slice, midiBuffer);
+                        else
+                            pluginInstance->processBlock (slice, midiBuffer);
+                        position = end;
+                    }
+                }""")
+replace_once("""            jassert (midiBuffer.getNumEvents() <= numMidiEventsComingIn);
+           #endif
+        }
+    }
+
+    //==============================================================================
+    Steinberg::uint32 PLUGIN_API getProcessContextRequirements() override""","""            jassert (midiBuffer.getNumEvents() <= numMidiEventsComingIn);
+           #endif
+        }
+        return true;
+    }
+
+    //==============================================================================
+    Steinberg::uint32 PLUGIN_API getProcessContextRequirements() override""")
+p.write_text(s,encoding="utf-8")
+print("P006 pinned JUCE offset patch applied")

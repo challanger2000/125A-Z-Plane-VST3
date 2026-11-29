@@ -6,6 +6,8 @@ endif()
 include(FetchContent)
 FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 29396c22c93392d6738e021b83196283d6e4d850)
 FetchContent_MakeAvailable(JUCE)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/patch_juce_offsets.py" "${juce_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 juce_add_plugin(ZPlane
     COMPANY_NAME "125A Systems"
     PLUGIN_MANUFACTURER_CODE A125
