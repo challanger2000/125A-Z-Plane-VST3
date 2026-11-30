@@ -1,4 +1,4 @@
-name: P017 native stress test tool only
+name: P017 native stress test tool only (nonzero smoke stimulus)
 on:
   push:
     branches: [develop/p003-juce-host]

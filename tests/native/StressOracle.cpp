@@ -62,7 +62,7 @@ void pulses(Direct& d,bool smoke){
  unsigned cases=0;double minDelta=1;
  for(int phase=0;phase<32;++phase)for(int width:{1,2,4,8,16,32}){
   auto p=fixture(2);p.morph=.2f;alignas(64) State st[2]{};for(auto& s:st)check(d.a->prepare(s.data(),48000,&p)!=0,"pulse prepare");double peak=0;
-  for(int i=0;i<2048;++i){float l[2],r[2]{};for(int k=0;k<2;++k){l[k]=i==0?.02f:float(i%17-8)*.0001f;auto q=p;if(k&&i>=64+phase&&i<64+phase+width)q.morph=.8f;check(d.a->process(st[k].data(),l+k,r+k,1,&q)!=0,"pulse process");}peak=std::max(peak,std::abs(double(l[0])-l[1]));}
+  for(int i=0;i<2048;++i){float l[2],r[2]{};for(int k=0;k<2;++k){l[k]=smoke?.01f:(i==0?.02f:float(i%17-8)*.0001f);auto q=p;if(k&&i>=64+phase&&i<64+phase+width)q.morph=.8f;check(d.a->process(st[k].data(),l+k,r+k,1,&q)!=0,"pulse process");}peak=std::max(peak,std::abs(double(l[0])-l[1]));}
   check(peak>1e-8,"lost legal short pulse");minDelta=std::min(minDelta,peak);++cases;
  }
  std::cout<<"PASS "<<cases<<" pulse cases; min delta="<<minDelta<<std::endl;
