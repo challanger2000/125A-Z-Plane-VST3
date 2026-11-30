@@ -204,17 +204,23 @@ jobs:
           New-Item -ItemType Directory -Force private-tools | Out-Null
           Copy-Item $stress.FullName private-tools/
       - name: Actual JUCE widget regression on production shared code
+        id: gui_regression
         shell: pwsh
         run: |
           cmake --build build --config Release --target GuiOracle --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $gui=Get-ChildItem build -Recurse -File -Filter GuiOracle.exe | Select-Object -First 1
-          $fixture=Get-ChildItem build -Recurse -File -Filter ZPlaneEngine.dll | Where-Object { $_.FullName -notlike '*vst3*' } | Select-Object -First 1
-          if (!$gui -or !$fixture) { throw 'GUI oracle inputs missing' }
-          if ($fixture.DirectoryName -ne $gui.DirectoryName) { Copy-Item $fixture.FullName $gui.DirectoryName -Force }
-          & $gui.FullName 2>&1 | Tee-Object gui-results.txt
+          # Both MSBuild targets have an explicit, verified Release output directory.
+          # Do not glob/exclude full paths: the repository itself contains "VST3".
+          $gui=Join-Path $PWD 'build/Release/GuiOracle.exe'
+          $fixture=Join-Path $PWD 'build/Release/ZPlaneEngine.dll'
+          foreach ($file in @($gui,$fixture)) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing exact GUI oracle input: $file" }
+            Get-FileHash -LiteralPath $file -Algorithm SHA256 | Format-List
+          }
+          & $gui 2>&1 | Tee-Object gui-results.txt
           if ($LASTEXITCODE -ne 0) { throw 'GUI regression failed' }
       - name: Run pinned portable tester on the new synthetic-backed VST3
+        if: ${{ !cancelled() && (success() || steps.gui_regression.outcome == 'failure') }}
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
