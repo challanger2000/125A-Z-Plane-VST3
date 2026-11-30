@@ -1,0 +1,16 @@
+# P019 native matched timing result — 2026-11-30
+
+Owner RESULT-20261130-201730-427.zip SHA256 c1118b13d1628abbfd725daf82851b37272f0de67f3ab06acb8818c470bd1143. Both archives CRC-valid; all 11 reported hashes independently matched the retained private package. Exact P016 and P018 host/engine identities match prior native results. Windows NT 10.0.26300.0 x64, i9-11900K, 16 logical CPUs, Balanced power scheme, thread affinity 0x8000, default priority. Four ABBA runs P016/P018/P018/P016; exit 0 each, stderr empty. All 684032 CSV rows parsed finite; each run 171008 rows, 660 single-instance cases x 256 blocks and four paced cases x 512 groups. All 664 corresponding case PCM hashes agree across all four runs (2656 reported hashes). No private binaries, raw user CSV or reference data committed.
+
+## Matched unpaced six-rate results
+Each version: 168960 wall-only and 168960 cycle-profiled callbacks. No measured callback exceeded its budget.
+- Wall-only mean normalized budget fraction .131579 -> .068569 (47.9% reduction); p95 .251400 -> .128717; p99 .254100 -> .150600; max .369300 -> .276600.
+- Profiled mean .131776 -> .068641; p99 .254100 -> .149664; maximum .411232 -> .273600. Mean thread cycles per callback 275991 -> 144117 (47.8% reduction). Counts not converted to time; CPU frequency not inferred. Profiled vs wall-only nearly identical mean and PCM, calibration empty bracket p99 .1 us, cycle bracket median approx 1051 cycles.
+- Earlier P018 stress method differed (prepared queues/references interleaved with measured calls, no affinity control, nine rates); cannot retrospectively assign every previous overrun to scheduling.
+
+## Paced four-instance groups
+2048 groups per run, 4096 per version; 64 samples, 48/96 kHz, moderate and dense automation, serial calls on same logical CPU. Zero callback-duration overruns for either version. P018 moderate maximum duration 188.1 us at 48k and 168.6 us at 96k; dense 1121.5 us at 48k and 545.1 us at 96k, below respective 1333.33/666.67 us budgets. P018 dense mean normalized fraction .333034 vs P016 .398574; moderate .105490 vs .117428.
+Scheduled-period completion misses remain: P016 688/4096, P018 715/4096. P018 236 groups were already beyond their deadline before processing started; all other misses combine start lateness and processing time. Maximum start lateness 4993.734 us, not a DSP callback duration. The default-priority timer-based runner demonstrates wake-up/dispatch lateness; it does not establish cause at driver/kernel level or real ASIO behavior. No blanket realtime PASS, no change to deadline rule.
+
+## Decision
+P018 computational improvement demonstrated on owner's Windows PC; further speculative DSP optimization not justified by these data alone. Preserve product and references. Native functional tests and validator passed previously. Remaining paced end-to-end/physical ASIO qualification, GUI/recall interactions, independent audit, original application-level dynamic/special fidelity and musical evaluation remain unverified. Next technical step: consolidated independent review of unchanged P018, with actual DAW test only after safe audit clearance. No plugin modification, build, or new local diagnostic requested by this checkpoint.
