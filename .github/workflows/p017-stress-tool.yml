@@ -1,0 +1,57 @@
+name: P017 native stress test tool only
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p017-stress-tool.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tool:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact P016 host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46434404526 --repo challanger2000/125A-Z-Plane-VST3 --name P016-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE --dir p016
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile generic oracle and public fixtures only
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target StressOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Positive and negative smoke tests
+        shell: pwsh
+        run: |
+          $bundle=Get-ChildItem p016 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $oracle=Get-ChildItem oracle-build -Recurse -File -Filter StressOracle.exe | Select-Object -First 1
+          $fixture=Get-ChildItem fixture-build -Recurse -File -Filter ZPlaneEngine.dll | Select-Object -First 1
+          $fault=Get-ChildItem fixture-build -Recurse -File -Filter ZPlaneFaultEngine.dll | Select-Object -First 1
+          if (!$bundle -or !$oracle -or !$fixture -or !$fault) { throw 'inputs missing' }
+          Copy-Item $fault.FullName (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll') -Force
+          & $oracle.FullName $bundle.FullName smoke 2>&1 | Tee-Object negative.txt
+          if ($LASTEXITCODE -ne 1 -or !(Select-String -Path negative.txt -Pattern 'FAIL stress prepare')) { throw 'negative not detected' }
+          Copy-Item $fixture.FullName (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll') -Force
+          & $oracle.FullName $bundle.FullName smoke 2>&1 | Tee-Object positive.txt
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path positive.txt -Pattern 'PASS dense native host cases=330 callbacks=2640')) { throw 'synthetic smoke failed' }
+          New-Item -ItemType Directory -Force tool-output | Out-Null
+          Copy-Item $oracle.FullName tool-output/
+          Get-FileHash tool-output/StressOracle.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P017-GENERIC-STRESS-TOOL
+          path: |
+            tool-output/
+            negative.txt
+            positive.txt
+          retention-days: 7
+          if-no-files-found: error
