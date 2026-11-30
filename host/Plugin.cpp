@@ -78,7 +78,7 @@ class Processor final:public juce::AudioProcessor {
     alignas(zpAlignment) std::array<std::byte,zpStateCapacity> engine{};
     std::atomic<int> statusCode{0};
     std::atomic<double> displayRate{0};
-    bool ready=false;
+    bool ready=false, renderOK=true, recoveryRequired=false;
     std::mutex restoreMutex;
     std::atomic<uint64_t> restoreEpoch{0};
     // Recall and one audio automation group are mutually exclusive writers.
@@ -121,12 +121,14 @@ public:
         return p;
     }
     void prepareToPlay(double rate,int)override{
-        ready=false;displayRate.store(rate);
+        ready=false;recoveryRequired=false;renderOK=true;displayRate.store(rate);
         if(!backend.api){statusCode.store(-1);return;}
         auto p=audioControls();ready=backend.api->prepare(engine.data(),rate,&p)!=0;
         statusCode.store(ready?2:-2);
     }
-    void releaseResources()override{ready=false;}
+    void releaseResources()override{ready=false;recoveryRequired=false;}
+    bool isPrepared()const noexcept{return ready;}
+    bool lastRenderSucceeded()const noexcept{return renderOK;}
     ZPControls audioControls(bool forced=false)noexcept{
         const auto before=restoreEpoch.load(std::memory_order_seq_cst);
         if((before&1u)==0){auto candidate=controls();if(restoreEpoch.load(std::memory_order_seq_cst)==before)lastAudioControls=candidate;}
@@ -135,13 +137,27 @@ public:
     void reset()override{
         if(!ready||!backend.api)return;
         auto p=audioControls();ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
-        statusCode.store(ready?2:-2);
+        recoveryRequired=false;renderOK=true;statusCode.store(ready?2:-2);
     }
     void run(juce::AudioBuffer<float>& b,bool forced)noexcept{
         juce::ScopedNoDenormals noDenormals;
-        if(!ready||b.getNumChannels()!=2||b.getNumSamples()==0)return;
+        renderOK=true;
+        if(b.getNumSamples()==0||b.getNumChannels()==0)return;
+        auto fail=[&](int code){b.clear();renderOK=false;recoveryRequired=true;statusCode.store(code);};
+        if(!ready||!backend.api||b.getNumChannels()!=2){fail(backend.api?-2:-1);return;}
         auto p=audioControls(forced);
-        if(!backend.api->process(engine.data(),b.getWritePointer(0),b.getWritePointer(1),unsigned(b.getNumSamples()),&p))statusCode.store(-3);
+        // No failed partially-written slice may reach the host. A failed
+        // render invalidates the wet history; reinitialise before recovery.
+        if(recoveryRequired){
+            ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
+            if(!ready){fail(-2);return;}recoveryRequired=false;
+        }
+        if(!backend.api->process(engine.data(),b.getWritePointer(0),b.getWritePointer(1),unsigned(b.getNumSamples()),&p)){fail(-3);return;}
+        // Emergency numeric-fault rejection, NOT a loudness limiter.
+        // 64 FS (+36.1 dBFS) is a provisional generous numeric headroom bound.
+        for(int ch=0;ch<2;++ch){auto* values=b.getReadPointer(ch);for(int i=0;i<b.getNumSamples();++i)
+            if(!std::isfinite(values[i])||std::abs(values[i])>64.f){fail(-3);return;}}
+        statusCode.store(2);
     }
     void processBlock(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,false);}
     void processBlockBypassed(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,true);}
@@ -274,7 +290,12 @@ public:
     }
     void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(20));slider.setBounds(b.reduced(2));}
     void title(const juce::String& s){label.setText(s,juce::dontSendNotification);}
-    void refresh(){if(parameter&&!slider.isMouseButtonDown()&&!slider.hasKeyboardFocus(true))slider.setValue(parameter->convertFrom0to1(parameter->getValue()),juce::dontSendNotification);}
+    void cancelTextEdit(){slider.hideTextBox(true);}
+    void refresh(){
+        bool editing=false;
+        for(auto* child:slider.getChildren())if(auto* label=dynamic_cast<juce::Label*>(child))editing|=label->isBeingEdited();
+        if(parameter&&!slider.isMouseButtonDown()&&!editing)slider.setValue(parameter->convertFrom0to1(parameter->getValue()),juce::dontSendNotification);
+    }
 };
 class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     Processor& proc;
@@ -288,6 +309,7 @@ class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     std::vector<std::unique_ptr<ParamControl>> controls;
     juce::TooltipWindow tips{this,600};
     unsigned shownFilter=999;
+    uint64_t editorRevision=0;
     void updateProgramControls(){
         const auto f=proc.controls().filter;
         if(f==shownFilter)return;shownFilter=f;
@@ -325,7 +347,7 @@ public:
         tabs.addTab("PROGRAMMABLE FILTERS",juce::Colour(0xff1d242b),&programPage,false);
         addAndMakeVisible(tabs);
         setResizable(true,true);setResizeLimits(800,650,1600,1300);getConstrainer()->setFixedAspectRatio(1000./820.);
-        setSize(1000,820);updateProgramControls();startTimerHz(15);
+        setSize(1000,820);editorRevision=proc.recallRevision();updateProgramControls();startTimerHz(15);
     }
     ~Editor()override{stopTimer();tabs.clearTabs();setLookAndFeel(nullptr);}
     void resized()override{
@@ -347,6 +369,9 @@ public:
         }}
     }
     void timerCallback()override{
+        const auto revision=proc.recallRevision();
+        if(revision&1u)return;
+        if(revision!=editorRevision){for(auto& c:controls)c->cancelTextEdit();editorRevision=revision;}
         // GUI reads the authoritative atomics on the message thread, never via audio-thread listeners.
         if(!selector.isPopupActive())selector.setSelectedId(int(proc.controls().filter)+1,juce::dontSendNotification);
         if(!bypassButton.isDown())if(auto* p=proc.getBypassParameter())bypassButton.setToggleState(p->getValue()>=.5f,juce::dontSendNotification);
@@ -383,6 +408,8 @@ juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();}
 namespace juce {
+bool zpPrepared(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->isPrepared();}
+bool zpRenderSucceeded(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->lastRenderSucceeded();}
 uint64_t zpRecallRevision(AudioProcessor& p)noexcept{
     if(auto* proc=dynamic_cast<Processor*>(&p))return proc->recallRevision();
     return 1;

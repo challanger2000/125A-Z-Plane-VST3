@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P013_LINEAR_SCHEDULE"
+marker="// 125A_P016_LINEAR_SCHEDULE"
 if marker in s:
-    print("P013 patch already applied");sys.exit(0)
-if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE", "// 125A_P012_LINEAR_SCHEDULE")):
+    print("P016 patch already applied");sys.exit(0)
+if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE", "// 125A_P012_LINEAR_SCHEDULE", "// 125A_P013_LINEAR_SCHEDULE")):
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P013_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P016_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -209,9 +209,9 @@ replace_once("""                if (pluginInstance->getBypassParameter() == null
                             pluginInstance->processBlockBypassed (slice, midiBuffer);
                         else
                             pluginInstance->processBlock (slice, midiBuffer);
-                        position = end;
+                        if (! zpRenderSucceeded (*pluginInstance))\n                        {\n                            buffer.clear();\n                            (void) schedule.finishSuspended();\n                            return false;\n                        }\n                        position = end;
                     }
-                }""")
+                }\n                if (! zpRenderSucceeded (*pluginInstance)) { buffer.clear(); return false; }""")
 replace_once("""            jassert (midiBuffer.getNumEvents() <= numMidiEventsComingIn);
            #endif
         }
@@ -235,7 +235,7 @@ replace_once("""            if (pluginInstance->isSuspended())
                 if (! schedule.finishSuspended()) return false;
             }""")
 # P008: bounded, truthful state reader for the product's own bypass parameter.
-replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nuint64_t zpRecallRevision (AudioProcessor&) noexcept;\nbool zpBeginAutomationGroup (AudioProcessor&, uint64_t) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
+replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nbool zpPrepared (AudioProcessor&) noexcept;\nbool zpRenderSucceeded (AudioProcessor&) noexcept;\nuint64_t zpRecallRevision (AudioProcessor&) noexcept;\nbool zpBeginAutomationGroup (AudioProcessor&, uint64_t) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
 start=s.index("    void setStateInformation (const void* data, int sizeAsInt)\n")
 end=s.index("    //==============================================================================\n",start)
 s=s[:start]+r"""    bool setStateInformation (const void* data, int sizeAsInt)
@@ -312,5 +312,67 @@ replace_once("            const ScopedLock sl (pluginInstance->getCallbackLock()
                 // while another thread owns its callback/lifecycle lock.
                 return schedule.finishSuspended();
             }""")
+
+# P016: reject failed preparation and keep FL's ownership protocol without
+# blocking the callback. A rejected FL callback explicitly fails and writes
+# silence directly to the host-owned outputs; no mapper/lifecycle state touched.
+replace_once("        const auto willBeActive = (state != 0);", "        auto willBeActive = (state != 0);")
+replace_once("            preparePlugin (sampleRate, bufferSize, CallPrepareToPlay::yes);",
+"""            preparePlugin (sampleRate, bufferSize, CallPrepareToPlay::yes);
+            if (! zpPrepared (*pluginInstance)) { willBeActive = false; return kResultFalse; }""")
+replace_once("""    tresult PLUGIN_API process (Vst::ProcessData& data) override
+    {
+        const FLStudioDIYSpecificationEnforcementLock lock (flStudioDIYSpecificationEnforcementMutex);""",
+"""    tresult PLUGIN_API process (Vst::ProcessData& data) override
+    {
+        const FLStudioDIYSpecificationEnforcementLock lock (flStudioDIYSpecificationEnforcementMutex, true);
+        if (! lock.acquired())
+        {
+            if (data.numSamples > 0 && data.outputs != nullptr)
+                for (int i = 0; i < data.numOutputs; ++i)
+                {
+                    auto& bus = data.outputs[i];
+                    for (int ch = 0; ch < bus.numChannels; ++ch)
+                    {
+                        if (data.symbolicSampleSize == Vst::kSample32 && bus.channelBuffers32 != nullptr && bus.channelBuffers32[ch] != nullptr)
+                            zeromem (bus.channelBuffers32[ch], size_t (data.numSamples) * sizeof (float));
+                        else if (data.symbolicSampleSize == Vst::kSample64 && bus.channelBuffers64 != nullptr && bus.channelBuffers64[ch] != nullptr)
+                            zeromem (bus.channelBuffers64[ch], size_t (data.numSamples) * sizeof (double));
+                    }
+                }
+            return kResultFalse;
+        }""")
+replace_once("""        explicit FLStudioDIYSpecificationEnforcementLock (CriticalSection& mutex)
+        {
+            static const auto lockRequired = PluginHostType().isFruityLoops();
+
+            if (lockRequired)
+                lock.emplace (mutex);
+        }
+
+    private:
+        std::optional<ScopedLock> lock;""",
+"""        explicit FLStudioDIYSpecificationEnforcementLock (CriticalSection& mutex, bool nonblocking = false)
+        {
+            static const auto lockRequired = PluginHostType().isFruityLoops();
+            if (lockRequired)
+            {
+                if (nonblocking) trial.emplace (mutex);
+                else lock.emplace (mutex);
+            }
+        }
+        bool acquired() const noexcept { return ! trial.has_value() || trial->isLocked(); }
+
+    private:
+        std::optional<ScopedLock> lock;
+        std::optional<ScopedTryLock> trial;""")
+# Per pinned Steinberg IEditController::setParamNormalized contract, a host
+# controller display update is not a processor write. Audio changes arrive
+# through IParameterChanges (including zero-frame flush). GUI gestures
+# already write their own processor parameters and notify the host.
+replace_once("""                if (! owner.vst3IsPlaying)
+                    setValueAndNotifyIfChanged (param, (float) v);""",
+"""                // P016: controller-only feedback; never overwrite audio automation.""")
+
 p.write_text(s,encoding="utf-8")
-print("P013 nonblocking lifecycle acquisition applied")
+print("P016 safety/controller/FL patch applied")

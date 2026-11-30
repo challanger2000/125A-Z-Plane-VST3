@@ -3,3 +3,7 @@ project(ZPlaneSyntheticQA LANGUAGES CXX)
 add_library(ZPlaneSyntheticFixture SHARED SyntheticBackend.cpp)
 target_compile_features(ZPlaneSyntheticFixture PRIVATE cxx_std_20)
 set_target_properties(ZPlaneSyntheticFixture PROPERTIES OUTPUT_NAME "ZPlaneEngine")
+
+add_library(ZPlaneFaultFixture SHARED FaultBackend.cpp)
+target_compile_features(ZPlaneFaultFixture PRIVATE cxx_std_20)
+set_target_properties(ZPlaneFaultFixture PROPERTIES OUTPUT_NAME "ZPlaneFaultEngine")
