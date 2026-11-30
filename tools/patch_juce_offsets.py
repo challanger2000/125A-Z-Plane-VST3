@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P010_LINEAR_SCHEDULE"
+marker="// 125A_P011_LINEAR_SCHEDULE"
 if marker in s:
-    print("P010 patch already applied");sys.exit(0)
-if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE")):
+    print("P011 patch already applied");sys.exit(0)
+if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE")):
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P010_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P011_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -33,16 +33,35 @@ code=r"""
         Cursor cursors[128] {};
         int used = 0;
         AudioProcessor* processor = nullptr;
+        uint64_t revision = 1;
         struct Group
         {
             AudioProcessor* p;
-            explicit Group (AudioProcessor* proc) noexcept : p (proc) { if (p) zpBeginAutomationGroup (*p); }
-            ~Group() { if (p) zpEndAutomationGroup (*p); }
+            bool acquired;
+            Group (AudioProcessor* proc, uint64_t rev) noexcept : p (proc), acquired (p != nullptr && zpBeginAutomationGroup (*p, rev)) {}
+            ~Group() { if (acquired) zpEndAutomationGroup (*p); }
         };
+        struct Pending { AudioProcessorParameter* param = nullptr; float value = 0; };
+        bool apply (Pending* pending, int count)
+        {
+            if (used == 0) return true;
+            Group group (processor, revision);
+            if (! group.acquired)
+            {
+                // A recall superseded this entire host queue. Never rebind it to the new state.
+                used = 0;
+                return true;
+            }
+            for (int i = 0; i < count; ++i)
+                if (pending[i].param != nullptr)
+                    setValueAndNotifyIfChanged (*pending[i].param, pending[i].value);
+            return true;
+        }
 
         bool initialise (Vst::IParameterChanges* changes, int frames, JuceVST3Component& owner)
         {
             processor = owner.pluginInstance;
+            revision = zpRecallRevision (*processor); // before any host queue virtual call
             if (frames < 0) return false;
             if (changes == nullptr) return true;
             const auto num = changes->getParameterCount();
@@ -81,7 +100,8 @@ code=r"""
         // All queues have been validated above, and are immutable during process().
         bool deliver (int position)
         {
-            Group group (used > 0 ? processor : nullptr);
+            Pending pending[128] {};
+            int count = 0;
             for (int i = 0; i < used; ++i)
             {
                 auto& c = cursors[i];
@@ -90,7 +110,7 @@ code=r"""
                 if (c.offset == position)
                 {
                     if (c.param != nullptr)
-                        setValueAndNotifyIfChanged (*c.param, (float) c.value);
+                        pending[count++] = { c.param, (float) c.value };
                     c.previousOffset = c.offset;
                     c.previousValue = c.value;
                     ++c.index;
@@ -102,10 +122,11 @@ code=r"""
                 {
                     const auto t = double (position - c.previousOffset) / double (c.offset - c.previousOffset);
                     const auto y = c.previousValue + t * (c.value - c.previousValue);
-                    setValueAndNotifyIfChanged (*c.param, (float) y);
+                    pending[count++] = { c.param, (float) y };
                 }
             }
-            return true;
+            // No host queue virtual calls under the writer gate.
+            return apply (pending, count);
         }
         int nextOffset (int position, int frames) const
         {
@@ -124,16 +145,17 @@ code=r"""
         }
         bool finishSuspended()
         {
-            Group group (used > 0 ? processor : nullptr);
+            Pending pending[128] {};
+            int count = 0;
             for (int i = 0; i < used; ++i)
             {
                 auto& c = cursors[i];
                 Steinberg::int32 offset = 0;
                 double value = 0;
                 if (c.queue->getPoint (c.count - 1, offset, value) != kResultTrue) return false;
-                if (c.param != nullptr) setValueAndNotifyIfChanged (*c.param, (float) value);
+                if (c.param != nullptr) pending[count++] = { c.param, (float) value };
             }
-            return true;
+            return apply (pending, count);
         }
     };
 
@@ -210,7 +232,7 @@ replace_once("""            if (pluginInstance->isSuspended())
                 if (! schedule.finishSuspended()) return false;
             }""")
 # P008: bounded, truthful state reader for the product's own bypass parameter.
-replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nvoid zpBeginAutomationGroup (AudioProcessor&) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
+replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nuint64_t zpRecallRevision (AudioProcessor&) noexcept;\nbool zpBeginAutomationGroup (AudioProcessor&, uint64_t) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
 start=s.index("    void setStateInformation (const void* data, int sizeAsInt)\n")
 end=s.index("    //==============================================================================\n",start)
 s=s[:start]+r"""    bool setStateInformation (const void* data, int sizeAsInt)
@@ -272,5 +294,10 @@ replace_once("            setStateInformation (vst2State->chunk.data(), (int) vs
 replace_once("        if (seekToBeginningOfStream() && ! detail::PluginUtilities::getHostType().isFruityLoops() && readFromMemoryStream (state))\n            return kResultTrue;\n\n", "")
 # An empty product snapshot signals a bounded capture failure, not a valid JUCE trailer.
 replace_once("        pluginInstance->getStateInformation (destData);\n", "        pluginInstance->getStateInformation (destData);\n        if (destData.isEmpty()) return;\n")
+# Correct IBStream success semantics: successful partial write is failure.
+replace_once("        return state->write (mem.getData(), (Steinberg::int32) mem.getSize());", """        Steinberg::int32 written = 0;
+        const auto expected = static_cast<Steinberg::int32> (mem.getSize());
+        const auto status = state->write (mem.getData(), expected, &written);
+        return status == kResultTrue && written == expected ? kResultTrue : kResultFalse;""")
 p.write_text(s,encoding="utf-8")
-print("P010 coherent save patch applied")
+print("P011 recall generation and exact stream write applied")

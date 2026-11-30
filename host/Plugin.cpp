@@ -80,6 +80,8 @@ class Processor final:public juce::AudioProcessor {
     bool ready=false;
     std::mutex restoreMutex;
     std::atomic<uint64_t> restoreEpoch{0};
+    // Recall and one audio automation group are mutually exclusive writers.
+    std::atomic_flag parameterWriter=ATOMIC_FLAG_INIT;
     // Single VST3 processing writer. Odd while one sample's complete queue group is applied.
     std::atomic<uint64_t> automationEpoch{0};
     ZPControls lastAudioControls{};
@@ -89,6 +91,7 @@ public:
        params(*this,nullptr,"ZPlaneState",layout()){
         selected=params.getRawParameterValue("filter");bypass=params.getRawParameterValue("bypass");
         for(auto& d:definitions)cached.push_back(params.getRawParameterValue(d.id));
+        lastAudioControls=controls();
         statusCode.store(backend.api?1:-1);
     }
     const juce::String getName() const override{return "125A Z-Plane";}
@@ -119,13 +122,13 @@ public:
     void prepareToPlay(double rate,int)override{
         ready=false;displayRate.store(rate);
         if(!backend.api){statusCode.store(-1);return;}
-        auto p=controls();lastAudioControls=p;ready=backend.api->prepare(engine.data(),rate,&p)!=0;
+        auto p=audioControls();ready=backend.api->prepare(engine.data(),rate,&p)!=0;
         statusCode.store(ready?2:-2);
     }
     void releaseResources()override{ready=false;}
     ZPControls audioControls(bool forced=false)noexcept{
-        const auto before=restoreEpoch.load(std::memory_order_acquire);
-        if((before&1u)==0){auto candidate=controls();if(restoreEpoch.load(std::memory_order_acquire)==before)lastAudioControls=candidate;}
+        const auto before=restoreEpoch.load(std::memory_order_seq_cst);
+        if((before&1u)==0){auto candidate=controls();if(restoreEpoch.load(std::memory_order_seq_cst)==before)lastAudioControls=candidate;}
         auto p=lastAudioControls;if(forced)p.mix=0;return p;
     }
     void reset()override{
@@ -144,8 +147,18 @@ public:
     juce::AudioProcessorParameter* getBypassParameter()const override{return params.getParameter("bypass");}
     bool hasEditor()const override{return true;}
     juce::AudioProcessorEditor* createEditor()override;
-    void beginAutomationGroup()noexcept{automationEpoch.fetch_add(1,std::memory_order_seq_cst);}
-    void endAutomationGroup()noexcept{automationEpoch.fetch_add(1,std::memory_order_seq_cst);}
+    uint64_t recallRevision()const noexcept{return restoreEpoch.load(std::memory_order_seq_cst);}
+    bool beginAutomationGroup(uint64_t revision)noexcept{
+        if((revision&1u)||recallRevision()!=revision)return false;
+        if(parameterWriter.test_and_set(std::memory_order_acquire))return false;
+        if(recallRevision()!=revision){parameterWriter.clear(std::memory_order_release);return false;}
+        automationEpoch.fetch_add(1,std::memory_order_seq_cst);
+        return true;
+    }
+    void endAutomationGroup()noexcept{
+        automationEpoch.fetch_add(1,std::memory_order_seq_cst);
+        parameterWriter.clear(std::memory_order_release);
+    }
     void getStateInformation(juce::MemoryBlock& b)override{
         b.reset();
         // State loading and serialization are non-realtime. Only these two
@@ -208,11 +221,19 @@ public:
         }
         if(!std::all_of(seen.begin(),seen.end(),[](bool v){return v;}))return false;
         const std::lock_guard<std::mutex> serial(restoreMutex);
+        // No waiting on the audio thread. Recall is a non-RT operation;
+        // it must acquire the writer gate before mutating any parameter.
+        const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+        while(parameterWriter.test_and_set(std::memory_order_acquire)){
+            if(std::chrono::steady_clock::now()>=limit)return false;
+            std::this_thread::yield();
+        }
         struct Epoch {
             std::atomic<uint64_t>& value;
-            explicit Epoch(std::atomic<uint64_t>& v):value(v){value.fetch_add(1,std::memory_order_acq_rel);}
-            ~Epoch(){value.fetch_add(1,std::memory_order_release);}
-        } transaction(restoreEpoch);
+            std::atomic_flag& writer;
+            Epoch(std::atomic<uint64_t>& v,std::atomic_flag& w):value(v),writer(w){value.fetch_add(1,std::memory_order_seq_cst);}
+            ~Epoch(){value.fetch_add(1,std::memory_order_seq_cst);writer.clear(std::memory_order_release);}
+        } transaction(restoreEpoch,parameterWriter);
         params.replaceState(state);
         return true;
     }
@@ -346,8 +367,13 @@ juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();}
 namespace juce {
-void zpBeginAutomationGroup(AudioProcessor& p)noexcept{
-    if(auto* proc=dynamic_cast<Processor*>(&p))proc->beginAutomationGroup();
+uint64_t zpRecallRevision(AudioProcessor& p)noexcept{
+    if(auto* proc=dynamic_cast<Processor*>(&p))return proc->recallRevision();
+    return 1;
+}
+bool zpBeginAutomationGroup(AudioProcessor& p,uint64_t revision)noexcept{
+    if(auto* proc=dynamic_cast<Processor*>(&p))return proc->beginAutomationGroup(revision);
+    return false;
 }
 void zpEndAutomationGroup(AudioProcessor& p)noexcept{
     if(auto* proc=dynamic_cast<Processor*>(&p))proc->endAutomationGroup();
