@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P012_LINEAR_SCHEDULE"
+marker="// 125A_P013_LINEAR_SCHEDULE"
 if marker in s:
-    print("P012 patch already applied");sys.exit(0)
-if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE")):
+    print("P013 patch already applied");sys.exit(0)
+if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE", "// 125A_P012_LINEAR_SCHEDULE")):
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P012_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P013_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -302,5 +302,15 @@ replace_once("        return state->write (mem.getData(), (Steinberg::int32) mem
         const auto expected = static_cast<Steinberg::int32> (mem.getSize());
         const auto status = state->write (mem.getData(), expected, &written);
         return status == kResultTrue && written == expected ? kResultTrue : kResultFalse;""")
+# Preserve JUCE's lifecycle ownership protocol but never wait in audio.
+# Contended lifecycle transitions follow the existing suspended-output contract.
+replace_once("            const ScopedLock sl (pluginInstance->getCallbackLock());", """            const ScopedTryLock sl (pluginInstance->getCallbackLock());
+            if (! sl.isLocked())
+            {
+                buffer.clear();
+                // Consume only the final valid values; the DSP is not accessed
+                // while another thread owns its callback/lifecycle lock.
+                return schedule.finishSuspended();
+            }""")
 p.write_text(s,encoding="utf-8")
-print("P012 direct audio parameter updates applied")
+print("P013 nonblocking lifecycle acquisition applied")
