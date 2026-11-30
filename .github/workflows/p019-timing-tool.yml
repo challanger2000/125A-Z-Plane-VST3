@@ -1,0 +1,54 @@
+name: P019 timing diagnostic tool only
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p019-timing-tool.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tool:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch P018 host only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46443061213 --repo challanger2000/125A-Z-Plane-VST3 --name P018-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE --dir p018
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile independent generic timing oracle and fixture only
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release --target ZPlaneSyntheticFixture --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target TimingOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Synthetic smoke and measured wait vs busy counterprobe
+        shell: pwsh
+        run: |
+          $bundle=Get-ChildItem p018 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $oracle=Get-ChildItem oracle-build -Recurse -File -Filter TimingOracle.exe | Select-Object -First 1
+          $fixture=Get-ChildItem fixture-build -Recurse -File -Filter ZPlaneEngine.dll | Select-Object -First 1
+          if (!$bundle -or !$oracle -or !$fixture) { throw 'inputs missing' }
+          Copy-Item $fixture.FullName (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll') -Force
+          & $oracle.FullName $bundle.FullName timing-smoke.csv smoke 2>&1 | Tee-Object timing-smoke.txt
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path timing-smoke.txt -Pattern 'PASS timing data complete matched cases=18 unpaced callbacks=288 paced groups=64')) { throw 'Timing smoke failed' }
+          if (@(Import-Csv timing-smoke.csv).Count -ne 352) { throw 'Missing measurements' }
+          New-Item -ItemType Directory -Force tool-output | Out-Null
+          Copy-Item $oracle.FullName tool-output/
+          Get-FileHash tool-output/TimingOracle.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P019-GENERIC-TIMING-TOOL
+          path: |
+            tool-output/
+            timing-smoke.csv
+            timing-smoke.txt
+          retention-days: 7
+          if-no-files-found: error
