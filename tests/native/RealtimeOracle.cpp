@@ -115,16 +115,43 @@ void run(const std::string& path,const std::string& mode){
    Sample32* in[]{l.data(),r.data()},*out[]{ol.data(),orr.data()};
    AudioBusBuffers input{},output{};input.numChannels=output.numChannels=2;input.channelBuffers32=in;output.channelBuffers32=out;
    ProcessData d{};d.processMode=kRealtime;d.symbolicSampleSize=kSample32;d.numSamples=frames;d.numInputs=d.numOutputs=1;d.inputs=&input;d.outputs=&output;d.inputParameterChanges=changes;d.processContext=&ctx;
-   if(proc->process(d)!=kResultOk)return false;
+   const auto result=proc->process(d);
+   if(expected==2?result==kResultOk:result!=kResultOk)return false;
    for(unsigned k=0;k<frames;++k){
     if(!std::isfinite(ol[k])||!std::isfinite(orr[k]))return false;
     if(expected==0&&(ol[k]!=.5f||orr[k]!=-.25f))return false;
-    if(expected==1&&(ol[k]!=0.f||orr[k]!=0.f))return false;
+    if((expected==1||expected==2)&&(ol[k]!=0.f||orr[k]!=0.f))return false;
    }
    return true;
   };
   Trace quiet{};captured=nullptr;activeTrace=&quiet;bool ok=true;for(int i=0;i<1000;++i)if(!processBlock(nullptr,0)){ok=false;break;}activeTrace=nullptr;
   require(ok&&(quiet.calls+quiet.tries)>0&&quiet.overflow==0&&captured,"quiet trace");printTrace("No automation, 1000 callbacks",quiet);
+  // FL host-name counterprobe: use an executable named FL64.exe to exercise
+  // JUCE's actual Windows host-detection path. Capture the first actual lock.
+  if(mode=="fl-old"||mode=="fl-new"){
+   const bool old=mode=="fl-old";
+   require(old?(quiet.calls==1000&&quiet.tries==1000):(quiet.calls==0&&quiet.tries==2000),"FL detection / two-lock path not exercised");
+   auto* lock=captured;
+   HANDLE release=CreateEventW(nullptr,TRUE,FALSE,nullptr);require(release!=nullptr,"release event");
+   std::atomic<bool> held{false},released{false};
+   std::thread holder([&]{EnterCriticalSection(lock);held.store(true,std::memory_order_release);WaitForSingleObject(release,500);released.store(true,std::memory_order_release);LeaveCriticalSection(lock);});
+   while(!held.load(std::memory_order_acquire))std::this_thread::yield();
+   ParameterChanges change(1);add(change,morph,63,.5);
+   Trace contention{};activeTrace=&contention;
+   const bool rendered=processBlock(&change,old?0:2);
+   activeTrace=nullptr;const bool returnedWhileHeld=!released.load(std::memory_order_acquire);
+   SetEvent(release);holder.join();CloseHandle(release);
+   require(rendered,"FL contended PCM or status");
+   if(old)require(!returnedWhileHeld&&contention.contended==1&&savePair(*c).first==.5,"old FL blocking path not reproduced");
+   else {
+    require(returnedWhileHeld&&contention.calls==0&&contention.tryFailures==1&&savePair(*c).first==0,"FL rejection mutated state or waited");
+    require(processBlock(&change,0)&&savePair(*c).first==.5,"FL valid retry");
+   }
+   printTrace("Forced real FL lifecycle contention",contention);
+   std::cout<<(old?"PASS P013 FL blocking negative":"PASS P016 FL immediate failure, silence, state unchanged, valid retry")<<"\n";
+   require(proc->setProcessing(false)==kResultOk&&c->setActive(false)==kResultOk,"deactivate");
+   proc->release();require(c->terminate()==kResultOk,"terminate");return;
+  }
   // Capture the actual lifecycle critical section from the quiet callback.
   // An independent thread owns that exact OS object until explicitly released
   // or a bounded wait expires. No injected fake TryEnter result.
@@ -177,4 +204,4 @@ void run(const std::string& path,const std::string& mode){
  throw std::runtime_error("audio class absent");
 }
 }
-int main(int argc,char** argv){try{require(argc==3,"RealtimeOracle plugin.vst3 old|new");require(std::string(argv[2])=="old"||std::string(argv[2])=="new"||std::string(argv[2])=="baseline"||std::string(argv[2])=="previous","mode");run(argv[1],argv[2]);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
+int main(int argc,char** argv){try{require(argc==3,"RealtimeOracle plugin.vst3 old|new");require(std::string(argv[2])=="old"||std::string(argv[2])=="new"||std::string(argv[2])=="baseline"||std::string(argv[2])=="previous"||std::string(argv[2])=="fl-old"||std::string(argv[2])=="fl-new","mode");run(argv[1],argv[2]);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
