@@ -1,0 +1,48 @@
+name: P009 Windows lock and concurrent-state diagnostic (no host rebuild)
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p009-diagnostic.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact P008 artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46326205336 --repo challanger2000/125A-Z-Plane-VST3 --name P008-HOST-AND-OFFSET-EVIDENCE-NOT-A-RELEASE --dir p008
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build synthetic fixture and independent native diagnostic only
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target RealtimeOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Attribute lock attempts and measure concurrent state consistency
+        shell: pwsh
+        run: |
+          $bundle=Get-ChildItem p008 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $oracle=Get-ChildItem oracle-build -Recurse -File -Filter RealtimeOracle.exe | Select-Object -First 1
+          $fixture=Get-ChildItem fixture-build -Recurse -File -Filter ZPlaneEngine.dll | Select-Object -First 1
+          if (!$bundle -or !$oracle -or !$fixture) { throw 'Diagnostic inputs missing' }
+          Get-FileHash (Join-Path $bundle.FullName 'Contents/x86_64-win/125A Z-Plane.vst3')
+          Copy-Item $fixture.FullName (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')
+          & $oracle.FullName $bundle.FullName 2>&1 | Tee-Object diagnostic-results.txt
+          if ($LASTEXITCODE -ne 0) { throw "Diagnostic execution failed: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P009-SYNTHETIC-DIAGNOSTIC-NOT-A-RELEASE
+          path: diagnostic-results.txt
+          retention-days: 7
+          if-no-files-found: warn

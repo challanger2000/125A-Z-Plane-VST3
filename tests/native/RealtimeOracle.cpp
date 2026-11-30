@@ -1,0 +1,137 @@
+// Diagnostic for the actual P008 host with synthetic DSP only.
+#include "public.sdk/source/vst/hosting/module.h"
+#include "public.sdk/source/vst/hosting/hostclasses.h"
+#include "public.sdk/source/vst/hosting/parameterchanges.h"
+#include "public.sdk/source/common/memorystream.h"
+#include "pluginterfaces/vst/ivstcomponent.h"
+#include "pluginterfaces/vst/ivstaudioprocessor.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
+#include <windows.h>
+#include <intrin.h>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+using namespace VST3::Hosting;
+namespace {
+void require(bool v,const char* why){if(!v)throw std::runtime_error(why);}
+struct Site {uintptr_t rva{};uint64_t calls{},contended{};};
+struct Trace {std::array<Site,128> sites{};unsigned used{};uint64_t calls{},contended{},overflow{};};
+thread_local Trace* activeTrace=nullptr;
+using EnterFn=void (WINAPI*)(LPCRITICAL_SECTION);
+EnterFn original=nullptr;
+uintptr_t imageBase=0;
+__declspec(noinline) void WINAPI tracedEnter(LPCRITICAL_SECTION cs){
+ auto* t=activeTrace;
+ if(!t){original(cs);return;}
+ const auto site=reinterpret_cast<uintptr_t>(_ReturnAddress())-imageBase;
+ const bool contended=TryEnterCriticalSection(cs)==0;
+ if(contended)original(cs);
+ ++t->calls;if(contended)++t->contended;
+ unsigned i=0;for(;i<t->used;++i)if(t->sites[i].rva==site)break;
+ if(i==t->used){if(i==t->sites.size()){++t->overflow;return;}t->sites[i].rva=site;++t->used;}
+ ++t->sites[i].calls;if(contended)++t->sites[i].contended;
+}
+struct ImportHook {
+ ULONG_PTR* slot{};ULONG_PTR saved{};
+ explicit ImportHook(HMODULE mod){
+  require(mod!=nullptr,"loaded module handle");auto* b=reinterpret_cast<unsigned char*>(mod);imageBase=reinterpret_cast<uintptr_t>(b);
+  auto* dos=reinterpret_cast<IMAGE_DOS_HEADER*>(b);require(dos->e_magic==IMAGE_DOS_SIGNATURE,"DOS");
+  auto* nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(b+dos->e_lfanew);require(nt->Signature==IMAGE_NT_SIGNATURE&&nt->FileHeader.Machine==IMAGE_FILE_MACHINE_AMD64,"PE");
+  auto* desc=reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(b+nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+  for(;desc->Name;++desc){if(!desc->OriginalFirstThunk)continue;
+   auto* names=reinterpret_cast<IMAGE_THUNK_DATA64*>(b+desc->OriginalFirstThunk);auto* iat=reinterpret_cast<IMAGE_THUNK_DATA64*>(b+desc->FirstThunk);
+   for(;names->u1.AddressOfData;++names,++iat){if(IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal))continue;
+    auto* n=reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(b+names->u1.AddressOfData);
+    if(std::strcmp(reinterpret_cast<char*>(n->Name),"EnterCriticalSection")==0){require(!slot,"multiple slots");slot=reinterpret_cast<ULONG_PTR*>(&iat->u1.Function);}
+   }
+  }
+  require(slot!=nullptr,"import missing");saved=*slot;original=reinterpret_cast<EnterFn>(saved);
+  DWORD old=0,tmp=0;require(VirtualProtect(slot,sizeof(*slot),PAGE_READWRITE,&old)!=0,"IAT write");
+  *slot=reinterpret_cast<ULONG_PTR>(&tracedEnter);require(VirtualProtect(slot,sizeof(*slot),old,&tmp)!=0,"IAT restore protection");
+ }
+ ~ImportHook(){if(slot){DWORD old=0,tmp=0;if(VirtualProtect(slot,sizeof(*slot),PAGE_READWRITE,&old)){*slot=saved;VirtualProtect(slot,sizeof(*slot),old,&tmp);}}}
+};
+constexpr ParamID filter=872991608u,morph=104083720u,mix=108124u;
+double readValue(const std::string& xml,const char* id){
+ auto p=xml.find(std::string("id=\"")+id+"\"");require(p!=std::string::npos,"missing parameter");
+ auto begin=xml.rfind("<PARAM",p),end=xml.find("/>",p);require(begin!=std::string::npos&&end!=std::string::npos,"PARAM tag");
+ auto v=xml.find("value=\"",begin);require(v!=std::string::npos&&v<end,"value");v+=7;
+ auto z=xml.find('"',v);require(z<end,"value end");return std::stod(xml.substr(v,z-v));
+}
+std::pair<double,double> savePair(IComponent& c){
+ MemoryStream s;require(c.getState(&s)==kResultOk&&s.getSize()>9,"state save");
+ uint32 magic=0,n=0;std::memcpy(&magic,s.getData(),4);std::memcpy(&n,s.getData()+4,4);
+ require(magic==0x21324356u&&n<static_cast<uint64_t>(s.getSize())-8,"state header");
+ std::string x(s.getData()+8,n);return {readValue(x,"morph"),readValue(x,"mix")};
+}
+void add(ParameterChanges& changes,ParamID id,int offset,double value){
+ int32 index=0,point=0;auto* q=changes.addParameterData(id,index);require(q&&q->addPoint(offset,value,point)==kResultOk,"queue");
+}
+void printTrace(const char* label,const Trace& t){
+ std::cout<<label<<" lock attempts="<<t.calls<<" contended="<<t.contended<<" sites="<<t.used<<" overflow="<<t.overflow<<"\n";
+ for(unsigned i=0;i<t.used;++i)std::cout<<"  return_RVA=0x"<<std::hex<<t.sites[i].rva<<std::dec<<" calls="<<t.sites[i].calls<<" contended="<<t.sites[i].contended<<"\n";
+}
+void run(const std::string& path){
+ std::string error;auto module=Module::create(path,error);require(bool(module),"module open");
+ HostApplication host;auto factory=module->getFactory();factory.setHostContext(&host);
+ for(const auto& info:factory.classInfos()){
+  if(info.category()!=kVstAudioEffectClass)continue;
+  auto c=factory.createInstance<IComponent>(info.ID());require(bool(c)&&c->initialize(&host)==kResultOk,"initialize");
+  IAudioProcessor* proc=nullptr;require(c->queryInterface(IAudioProcessor::iid,reinterpret_cast<void**>(&proc))==kResultOk&&proc,"processor");
+  require(c->activateBus(kAudio,kInput,0,true)==kResultOk&&c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
+  ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=48000.;setup.maxSamplesPerBlock=64;
+  require(proc->setupProcessing(setup)==kResultOk&&c->setActive(true)==kResultOk&&proc->setProcessing(true)==kResultOk,"setup");
+  ImportHook hook(GetModuleHandleW(L"125A Z-Plane.vst3"));
+  ParameterChanges initial(3);add(initial,filter,0,1./55.);add(initial,morph,0,0.);add(initial,mix,0,0.);
+  ProcessContext ctx{};ctx.sampleRate=48000.;ctx.state=ProcessContext::kPlaying;
+  ProcessData flush{};flush.processMode=kRealtime;flush.symbolicSampleSize=kSample32;flush.inputParameterChanges=&initial;flush.processContext=&ctx;
+  require(proc->process(flush)==kResultOk,"initial flush");
+  auto pair=savePair(*c);require(pair.first==0.&&pair.second==0.,"initial paired state");
+  constexpr unsigned frames=64;
+  auto processBlock=[&](ParameterChanges* changes){
+   std::array<float,frames> l{},r{},ol{},orr{};l.fill(.5f);r.fill(-.25f);
+   Sample32* in[]{l.data(),r.data()},*out[]{ol.data(),orr.data()};
+   AudioBusBuffers input{},output{};input.numChannels=output.numChannels=2;input.channelBuffers32=in;output.channelBuffers32=out;
+   ProcessData d{};d.processMode=kRealtime;d.symbolicSampleSize=kSample32;d.numSamples=frames;d.numInputs=d.numOutputs=1;d.inputs=&input;d.outputs=&output;d.inputParameterChanges=changes;d.processContext=&ctx;
+   if(proc->process(d)!=kResultOk)return false;
+   for(unsigned k=0;k<frames;++k)if(!std::isfinite(ol[k])||!std::isfinite(orr[k]))return false;
+   return true;
+  };
+  Trace quiet{};activeTrace=&quiet;bool ok=true;for(int i=0;i<1000;++i)if(!processBlock(nullptr)){ok=false;break;}activeTrace=nullptr;
+  require(ok&&quiet.calls>0&&quiet.overflow==0,"quiet trace");printTrace("No automation, 1000 callbacks",quiet);
+  ParameterChanges up(2),down(2);for(auto id:{morph,mix}){add(up,id,63,1.);add(down,id,63,0.);}
+  Trace dense{};std::atomic<bool> go{false},done{false},err{false};std::atomic<unsigned> blocks{0};
+  std::thread audio([&]{
+   while(!go.load(std::memory_order_acquire))std::this_thread::yield();
+   activeTrace=&dense;
+   for(unsigned i=0;i<6000;++i){if(!processBlock(i%2?&down:&up)){err=true;break;}blocks.fetch_add(1,std::memory_order_relaxed);}
+   activeTrace=nullptr;done.store(true,std::memory_order_release);
+  });
+  unsigned saves=0,torn=0;double firstA=0,firstB=0;
+  go.store(true,std::memory_order_release);
+  try{
+   while(!done.load(std::memory_order_acquire)){
+    auto p=savePair(*c);++saves;
+    if(p.first!=p.second){if(torn==0){firstA=p.first;firstB=p.second;}++torn;}
+   }
+  }catch(...){audio.join();throw;}
+  audio.join();
+  require(!err&&blocks==6000&&saves>0&&dense.overflow==0,"concurrent diagnostic incomplete");
+  printTrace("Dense paired automation plus concurrent saves, 6000 callbacks",dense);
+  std::cout<<"Concurrent saves="<<saves<<" torn="<<torn<<" first_morph="<<firstA<<" first_mix="<<firstB<<"\n";
+  auto final=savePair(*c);require(final.first==0&&final.second==0,"final pair");
+  std::cout<<"DIAGNOSTIC "<<(torn?"REPRODUCED_INCOHERENT_STATE":"NO_TORN_STATE_OBSERVED")<<" (not release gate)\n";
+  require(proc->setProcessing(false)==kResultOk&&c->setActive(false)==kResultOk,"deactivate");
+  proc->release();require(c->terminate()==kResultOk,"terminate");return;
+ }
+ throw std::runtime_error("audio class absent");
+}
+}
+int main(int argc,char** argv){try{require(argc==2,"RealtimeOracle plugin.vst3");run(argv[1]);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
