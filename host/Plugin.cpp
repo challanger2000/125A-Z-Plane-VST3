@@ -1,4 +1,8 @@
 #include "EngineABI.h"
+#include "StateXml.h"
+#include "StateGate.h"
+#include "OutputCheck.h"
+#include <optional>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <windows.h>
@@ -78,8 +82,10 @@ class Processor final:public juce::AudioProcessor {
     alignas(zpAlignment) std::array<std::byte,zpStateCapacity> engine{};
     std::atomic<int> statusCode{0};
     std::atomic<double> displayRate{0};
-    bool ready=false, renderOK=true, recoveryRequired=false;
-    std::mutex restoreMutex;
+    bool sessionActive=false, ready=false, renderOK=true, recoveryRequired=false;
+    std::atomic<bool> overloadSeen{false};
+    zpStateGate::Gate stateGate;
+    std::array<unsigned,54> guiGestureCounts{}; // message thread only
     std::atomic<uint64_t> restoreEpoch{0};
     // Recall and one audio automation group are mutually exclusive writers.
     std::atomic_flag parameterWriter=ATOMIC_FLAG_INIT;
@@ -126,12 +132,12 @@ public:
         return p;
     }
     void prepareToPlay(double rate,int)override{
-        ready=false;recoveryRequired=false;renderOK=true;displayRate.store(rate);
+        sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;displayRate.store(rate);overloadSeen.store(false);
         if(!backend.api){statusCode.store(-1);return;}
         auto p=audioControls();ready=backend.api->prepare(engine.data(),rate,&p)!=0;
-        statusCode.store(ready?2:-2);
+        sessionActive=ready;renderOK=ready;statusCode.store(ready?2:-2);
     }
-    void releaseResources()override{ready=false;recoveryRequired=false;}
+    void releaseResources()override{sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;overloadSeen.store(false);statusCode.store(backend.api?1:-1);}
     bool isPrepared()const noexcept{return ready;}
     bool lastRenderSucceeded()const noexcept{return renderOK;}
     ZPControls audioControls(bool forced=false)noexcept{
@@ -140,28 +146,34 @@ public:
         auto p=lastAudioControls;if(forced)p.mix=0;return p;
     }
     void reset()override{
-        if(!ready||!backend.api)return;
+        if(!sessionActive||!backend.api)return;
         auto p=audioControls();ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
-        recoveryRequired=false;renderOK=true;statusCode.store(ready?2:-2);
+        recoveryRequired=!ready;renderOK=ready;overloadSeen.store(false);statusCode.store(ready?2:-2);
+    }
+    bool processingTransition(bool start)noexcept{
+        if(!sessionActive)return !start;
+        if(!start||!ready||recoveryRequired)reset();
+        return ready;
     }
     void run(juce::AudioBuffer<float>& b,bool forced)noexcept{
         juce::ScopedNoDenormals noDenormals;
         renderOK=true;
         if(b.getNumSamples()==0||b.getNumChannels()==0)return;
         auto fail=[&](int code){b.clear();renderOK=false;recoveryRequired=true;statusCode.store(code);};
-        if(!ready||!backend.api||b.getNumChannels()!=2){fail(backend.api?-2:-1);return;}
+        if(!sessionActive||!backend.api||b.getNumChannels()!=2){fail(backend.api?-2:-1);return;}
         auto p=audioControls(forced);
         // No failed partially-written slice may reach the host. A failed
         // render invalidates the wet history; reinitialise before recovery.
-        if(recoveryRequired){
+        if(!ready||recoveryRequired){
             ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
             if(!ready){fail(-2);return;}recoveryRequired=false;
         }
-        if(!backend.api->process(engine.data(),b.getWritePointer(0),b.getWritePointer(1),unsigned(b.getNumSamples()),&p)){fail(-3);return;}
-        // Emergency numeric-fault rejection, NOT a loudness limiter.
-        // 64 FS (+36.1 dBFS) is a provisional generous numeric headroom bound.
-        for(int ch=0;ch<2;++ch){auto* values=b.getReadPointer(ch);for(int i=0;i<b.getNumSamples();++i)
-            if(!std::isfinite(values[i])||std::abs(values[i])>64.f){fail(-3);return;}}
+        const auto n=unsigned(b.getNumSamples());
+        auto* l=b.getWritePointer(0);auto* r=b.getWritePointer(1);
+        if(!zpOutput::finiteInput(l,r,n)||!backend.api->process(engine.data(),l,r,n,&p)){fail(-3);return;}
+        const auto checked=zpOutput::inspect(l,r,n);
+        if(!checked.finite){fail(-3);return;}
+        if(checked.overload)overloadSeen.store(true,std::memory_order_relaxed);
         statusCode.store(2);
     }
     void processBlock(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,false);}
@@ -185,7 +197,8 @@ public:
         b.reset();
         // State loading and serialization are non-realtime. Only these two
         // operations share this mutex; the audio thread never takes it.
-        const std::lock_guard<std::mutex> serial(restoreMutex);
+        auto serial=stateGate.acquire();
+        if(!serial||(recallRevision()&1u))return;
         std::array<float,54> values{};
         if(cached.size()+2!=values.size())return;
         const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
@@ -219,6 +232,7 @@ public:
         const auto* raw=static_cast<const unsigned char*>(data);
         if(juce::ByteOrder::littleEndianInt(raw)!=0x21324356u
            ||juce::ByteOrder::littleEndianInt(raw+4)!=unsigned(bytes-9)||raw[bytes-1]!=0)return false;
+        if(!zpStateXml::complete(std::string_view(reinterpret_cast<const char*>(raw+8),size_t(bytes-9))))return false;
         auto xml=getXmlFromBinary(data,bytes);if(!xml)return false;
         auto state=juce::ValueTree::fromXml(*xml);
         if(!state.hasType("ZPlaneState")||state.getNumChildren()!=int(definitions.size()+2))return false;
@@ -243,7 +257,8 @@ public:
             seen[index]=true;restored[index]=value;
         }
         if(!std::all_of(seen.begin(),seen.end(),[](bool v){return v;}))return false;
-        const std::lock_guard<std::mutex> serial(restoreMutex);
+        auto serial=stateGate.acquire();
+        if(!serial||!stateGate.canRestore(restoreEpoch))return false;
         // No waiting on the audio thread. Recall is a non-RT operation;
         // it must acquire the writer gate before mutating any parameter.
         const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
@@ -266,20 +281,166 @@ public:
         return true;
     }
     void setStateInformation(const void* data,int bytes)override{(void)restoreState(data,bytes);}
+    bool guiStampValid(uint64_t stamp)const noexcept{return zpStateGate::Gate::current(stamp,recallRevision());}
+    bool guiWrite(juce::RangedAudioParameter& parameter,float value,uint64_t stamp){
+        if(!std::isfinite(value)||value<0||value>1)return false;
+        return stateGate.write(stamp,restoreEpoch,[&]{
+            if(parameter.getValue()!=value)parameter.setValueNotifyingHost(value);
+        });
+    }
+    bool beginGuiGesture(juce::RangedAudioParameter& parameter,uint64_t stamp){
+        const auto i=parameter.getParameterIndex();
+        if(!guiStampValid(stamp)||i<0||size_t(i)>=guiGestureCounts.size())return false;
+        if(guiGestureCounts[size_t(i)]++==0)parameter.beginChangeGesture();
+        return true;
+    }
+    void endGuiGesture(juce::RangedAudioParameter& parameter){
+        const auto i=parameter.getParameterIndex();
+        if(i>=0&&size_t(i)<guiGestureCounts.size()&&guiGestureCounts[size_t(i)]&&--guiGestureCounts[size_t(i)]==0)parameter.endChangeGesture();
+    }
+    bool guiComplete(juce::RangedAudioParameter& parameter,float value,uint64_t stamp){
+        if(!beginGuiGesture(parameter,stamp))return false;
+        const bool ok=guiWrite(parameter,value,stamp);
+        endGuiGesture(parameter);return ok;
+    }
+    struct GuiSnapshot {uint64_t revision=1;std::array<float,54> values{};ZPControls target{};};
+    bool guiSnapshot(GuiSnapshot& result)const noexcept{
+        for(unsigned attempt=0;attempt<3;++attempt){
+            GuiSnapshot candidate;
+            const auto recall=recallRevision(),automation=automationEpoch.load(std::memory_order_seq_cst);
+            if((recall|automation)&1u)continue;
+            candidate.values[0]=selected->getValue();candidate.values[1]=bypass->getValue();
+            for(size_t i=0;i<cached.size();++i)candidate.values[i+2]=cached[i]->getValue();
+            candidate.target=controls();candidate.revision=recall;
+            if(recallRevision()==recall&&automationEpoch.load(std::memory_order_seq_cst)==automation){result=candidate;return true;}
+        }
+        return false;
+    }
+    bool overload()const noexcept{return overloadSeen.load(std::memory_order_relaxed);}
     juce::AudioProcessorValueTreeState& parameters() noexcept{return params;}
     const std::vector<Spec>& parameterSpecs()const noexcept{return definitions;}
     int status()const noexcept{return statusCode.load();}
     double rate()const noexcept{return displayRate.load();}
     double response(const ZPControls& p,double hz,double sr)const noexcept{return backend.api?backend.api->response(&p,hz,sr):-1.;}
 };
-class ParamControl final:public juce::Component {
-    juce::Slider slider;
-    juce::Label label;
-    juce::RangedAudioParameter* parameter{};
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+// UI controls do not write through APVTS attachments: the displayed
+// generation is part of every edit. JUCE's synchronous virtual valueChanged
+// callback avoids a delayed Slider::Listener write adopting a newer recall.
+class RevisionSlider final:public juce::Slider {
+    Processor& proc;
+    juce::RangedAudioParameter& param;
+    uint64_t shown=1,gesture=1,textSerial=0;
+    std::optional<uint64_t> textStamp,parsedStamp,eventStamp;
+    bool dragging=false,sentGesture=false,configured=false;
+    void finish(){if(sentGesture){sentGesture=false;proc.endGuiGesture(param);}dragging=false;}
 public:
-    ParamControl(Processor& p,const Spec& d,bool rotary){
-        parameter=p.parameters().getParameter(d.id);
+    RevisionSlider(Processor& p,const Spec& d):proc(p),param(*p.parameters().getParameter(d.id)){
+        setComponentID(d.id);setRange(d.low,d.high,d.interval);
+        setValue(param.convertFrom0to1(param.getValue()),juce::dontSendNotification);
+        setDoubleClickReturnValue(true,d.initial,juce::ModifierKeys::ctrlModifier);configured=true;
+    }
+    ~RevisionSlider()override{finish();}
+    void bindTextBox(){
+        for(auto* child:getChildren())if(auto* l=dynamic_cast<juce::Label*>(child)){
+            l->onEditorShow=[this]{++textSerial;textStamp=shown;parsedStamp.reset();};
+            l->onEditorHide=[this]{
+                const auto serial=textSerial;
+                juce::Component::SafePointer<RevisionSlider> safe(this);
+                juce::MessageManager::callAsync([safe,serial]{
+                    if(safe!=nullptr&&safe->textSerial==serial){safe->textStamp.reset();safe->parsedStamp.reset();}
+                });
+            };
+        }
+    }
+    void lookAndFeelChanged()override{juce::Slider::lookAndFeelChanged();if(configured)bindTextBox();}
+    double getValueFromText(const juce::String& value)override{
+        if(textStamp)parsedStamp=textStamp;
+        return param.convertFrom0to1(param.getValueForText(value));
+    }
+    juce::String getTextFromValue(double v)override{return param.getText(param.convertTo0to1(float(v)),0);}
+    void startedDragging()override{
+        finish();gesture=parsedStamp.value_or(eventStamp.value_or(shown));parsedStamp.reset();dragging=true;
+        sentGesture=proc.beginGuiGesture(param,gesture);
+    }
+    void stoppedDragging()override{finish();}
+    void valueChanged()override{
+        if(!configured)return;
+        const auto v=param.convertTo0to1(float(getValue()));
+        if(dragging){if(sentGesture)(void)proc.guiWrite(param,v,gesture);}
+        else{auto stamp=parsedStamp.value_or(eventStamp.value_or(shown));parsedStamp.reset();(void)proc.guiComplete(param,v,stamp);}
+    }
+    void mouseDown(const juce::MouseEvent& e)override{parsedStamp.reset();eventStamp=shown;juce::Slider::mouseDown(e);eventStamp.reset();}
+    void mouseDoubleClick(const juce::MouseEvent& e)override{parsedStamp.reset();eventStamp=shown;juce::Slider::mouseDoubleClick(e);eventStamp.reset();}
+    void mouseWheelMove(const juce::MouseEvent& e,const juce::MouseWheelDetails& w)override{parsedStamp.reset();eventStamp=shown;juce::Slider::mouseWheelMove(e,w);eventStamp.reset();}
+    bool keyPressed(const juce::KeyPress& k)override{parsedStamp.reset();eventStamp=shown;const auto ok=juce::Slider::keyPressed(k);eventStamp.reset();return ok;}
+    void refresh(float normalized,uint64_t revision){
+        bool editing=false;
+        for(auto* child:getChildren())if(auto* l=dynamic_cast<juce::Label*>(child))editing|=l->isBeingEdited();
+        if(revision!=shown&&editing){hideTextBox(true);editing=false;}
+        if((dragging&&gesture==revision)||(editing&&textStamp&&*textStamp==revision))return;
+        setValue(param.convertFrom0to1(normalized),juce::dontSendNotification);shown=revision;
+    }
+};
+class RevisionCombo final:public juce::ComboBox {
+    Processor& proc;juce::RangedAudioParameter& param;
+    uint64_t shown=1;std::optional<uint64_t> request;
+    bool ownPopup=false;
+    void commit(int index,uint64_t stamp){
+        if(index>=0&&index<getNumItems())(void)proc.guiComplete(param,float(index)/float(getNumItems()-1),stamp);
+        Processor::GuiSnapshot snapshot;if(proc.guiSnapshot(snapshot))refresh(snapshot.values[0],snapshot.revision);
+    }
+public:
+    explicit RevisionCombo(Processor& p):proc(p),param(*p.parameters().getParameter("filter")){setComponentID("filter");}
+    void refresh(float normalized,uint64_t revision){
+        if(ownPopup||isPopupActive())return;
+        setSelectedItemIndex(juce::roundToInt(normalized*float(getNumItems()-1)),juce::dontSendNotification);shown=revision;
+    }
+    void mouseDown(const juce::MouseEvent& e)override{if(!ownPopup&&!isPopupActive())request=shown;juce::ComboBox::mouseDown(e);}
+    void mouseUp(const juce::MouseEvent& e)override{if(!request&&!ownPopup&&!isPopupActive())request=shown;juce::ComboBox::mouseUp(e);}
+    bool keyPressed(const juce::KeyPress& k)override{
+        if(k==juce::KeyPress::upKey||k==juce::KeyPress::leftKey||k==juce::KeyPress::downKey||k==juce::KeyPress::rightKey){
+            if(!ownPopup&&!isPopupActive()){
+                const int delta=(k==juce::KeyPress::upKey||k==juce::KeyPress::leftKey)?-1:1;
+                commit(juce::jlimit(0,getNumItems()-1,getSelectedItemIndex()+delta),shown);
+            }return true;
+        }
+        if(k==juce::KeyPress::returnKey&&!ownPopup&&!isPopupActive())request=shown;
+        return juce::ComboBox::keyPressed(k);
+    }
+    void showPopup()override{
+        if(ownPopup)return;
+        const auto stamp=request.value_or(shown);request.reset();
+        if(!isEnabled()||!proc.guiStampValid(stamp)||getNumItems()<2){hidePopup();return;}
+        auto menu=*getRootMenu();ownPopup=true;
+        for(juce::PopupMenu::MenuItemIterator it(menu,true);it.next();)if(it.getItem().itemID!=0)it.getItem().isTicked=it.getItem().itemID==getSelectedId();
+        auto& lf=getLookAndFeel();menu.setLookAndFeel(&lf);
+        juce::PopupMenu::Options options=juce::PopupMenu::Options().withTargetComponent(this).withMinimumWidth(getWidth());
+        for(auto* child:getChildren())if(auto* l=dynamic_cast<juce::Label*>(child)){options=lf.getOptionsForComboBoxPopupMenu(*this,*l);break;}
+        juce::Component::SafePointer<RevisionCombo> safe(this);
+        menu.showMenuAsync(options,[safe,stamp](int result){if(safe!=nullptr){safe->ownPopup=false;safe->hidePopup();safe->commit(result-1,stamp);}});
+    }
+};
+class RevisionToggle final:public juce::ToggleButton {
+    Processor& proc;juce::RangedAudioParameter& param;
+    uint64_t shown=1;std::optional<uint64_t> mouseStamp;
+public:
+    explicit RevisionToggle(Processor& p):juce::ToggleButton("BYPASS"),proc(p),param(*p.parameters().getParameter("bypass")){setComponentID("bypass");setClickingTogglesState(false);}
+    void refresh(float normalized,uint64_t revision){if(mouseStamp)return;setToggleState(normalized>=.5f,juce::dontSendNotification);shown=revision;}
+    void mouseDown(const juce::MouseEvent& e)override{mouseStamp=shown;juce::ToggleButton::mouseDown(e);}
+    void mouseUp(const juce::MouseEvent& e)override{juce::ToggleButton::mouseUp(e);mouseStamp.reset();}
+    void clicked()override{
+        (void)proc.guiComplete(param,getToggleState()?0.f:1.f,mouseStamp.value_or(shown));
+        Processor::GuiSnapshot snapshot;if(proc.guiSnapshot(snapshot)){setToggleState(snapshot.values[1]>=.5f,juce::dontSendNotification);shown=snapshot.revision;}
+    }
+    bool keyPressed(const juce::KeyPress& k)override{
+        if(isEnabled()&&k==juce::KeyPress::returnKey){clicked();return true;}return juce::ToggleButton::keyPressed(k);
+    }
+};
+class ParamControl final:public juce::Component {
+    RevisionSlider slider;
+    juce::Label label;
+public:
+    ParamControl(Processor& p,const Spec& d,bool rotary):slider(p,d){
         label.setText(d.label.replace("Section ","S"),juce::dontSendNotification);
         label.setJustificationType(juce::Justification::centred);
         label.setFont(juce::Font(12.f));
@@ -291,32 +452,24 @@ public:
         slider.setDoubleClickReturnValue(true,d.initial,juce::ModifierKeys::ctrlModifier);
         slider.setName(d.label);
         slider.setTooltip(d.label+" — double click or Ctrl-click to reset");
-        attachment=std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(p.parameters(),d.id,slider);
+        slider.bindTextBox();
     }
     void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(20));slider.setBounds(b.reduced(2));}
     void title(const juce::String& s){label.setText(s,juce::dontSendNotification);}
-    void cancelTextEdit(){slider.hideTextBox(true);}
-    void refresh(){
-        bool editing=false;
-        for(auto* child:slider.getChildren())if(auto* label=dynamic_cast<juce::Label*>(child))editing|=label->isBeingEdited();
-        if(parameter&&!slider.isMouseButtonDown()&&!editing)slider.setValue(parameter->convertFrom0to1(parameter->getValue()),juce::dontSendNotification);
-    }
+    void refresh(float normalized,uint64_t revision){slider.refresh(normalized,revision);}
 };
 class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     Processor& proc;
     juce::LookAndFeel_V4 look;
-    juce::ComboBox selector;
-    juce::ToggleButton bypassButton{"BYPASS"};
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> selectorAttachment;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAttachment;
+    RevisionCombo selector;
+    RevisionToggle bypassButton;
     juce::TabbedComponent tabs{juce::TabbedButtonBar::TabsAtTop};
     juce::Component mainPage,programPage;
     std::vector<std::unique_ptr<ParamControl>> controls;
     juce::TooltipWindow tips{this,600};
     unsigned shownFilter=999;
-    uint64_t editorRevision=0;
-    void updateProgramControls(){
-        const auto f=proc.controls().filter;
+    Processor::GuiSnapshot displayed{};
+    void updateProgramControls(unsigned f){
         if(f==shownFilter)return;shownFilter=f;
         const bool dual=f>=18&&f<=20, shelf=f==21, designer=f==22;
         const char* dualNames[]={"A Freq 1","B Freq 1","Q 1","A Freq 2","B Freq 2","Q 2"};
@@ -325,7 +478,7 @@ class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
         for(unsigned i=22;i<52;++i)controls[i]->setEnabled(designer);
     }
 public:
-    Editor(Processor& p):AudioProcessorEditor(p),proc(p){
+    Editor(Processor& p):AudioProcessorEditor(p),proc(p),selector(p),bypassButton(p){
         look.setColour(juce::Slider::rotarySliderFillColourId,juce::Colour(0xff63c5c6));
         look.setColour(juce::Slider::rotarySliderOutlineColourId,juce::Colour(0xff3d4854));
         look.setColour(juce::Slider::thumbColourId,juce::Colour(0xffc6d5de));
@@ -341,8 +494,6 @@ public:
         if(choices)for(int i=0;i<choices->choices.size();++i)selector.addItem(choices->choices[i],i+1);
         selector.setName("Filter");
         addAndMakeVisible(selector);addAndMakeVisible(bypassButton);
-        selectorAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(proc.parameters(),"filter",selector);
-        bypassAttachment=std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(proc.parameters(),"bypass",bypassButton);
         const auto& specs=proc.parameterSpecs();
         for(unsigned i=0;i<specs.size();++i){
             auto c=std::make_unique<ParamControl>(proc,specs[i],i<8||i<22);
@@ -352,7 +503,7 @@ public:
         tabs.addTab("PROGRAMMABLE FILTERS",juce::Colour(0xff1d242b),&programPage,false);
         addAndMakeVisible(tabs);
         setResizable(true,true);setResizeLimits(800,650,1600,1300);getConstrainer()->setFixedAspectRatio(1000./820.);
-        setSize(1000,820);editorRevision=proc.recallRevision();updateProgramControls();startTimerHz(15);
+        setSize(1000,820);timerCallback();startTimerHz(15);
     }
     ~Editor()override{stopTimer();tabs.clearTabs();setLookAndFeel(nullptr);}
     void resized()override{
@@ -374,20 +525,19 @@ public:
         }}
     }
     void timerCallback()override{
-        const auto revision=proc.recallRevision();
-        if(revision&1u)return;
-        if(revision!=editorRevision){for(auto& c:controls)c->cancelTextEdit();editorRevision=revision;}
-        // GUI reads the authoritative atomics on the message thread, never via audio-thread listeners.
-        if(!selector.isPopupActive())selector.setSelectedId(int(proc.controls().filter)+1,juce::dontSendNotification);
-        if(!bypassButton.isDown())if(auto* p=proc.getBypassParameter())bypassButton.setToggleState(p->getValue()>=.5f,juce::dontSendNotification);
-        for(auto& c:controls)c->refresh();
-        updateProgramControls();repaint(0,0,getWidth(),int(getHeight()*.29)+100);
+        Processor::GuiSnapshot fresh;if(!proc.guiSnapshot(fresh))return;
+        displayed=fresh;
+        selector.refresh(fresh.values[0],fresh.revision);
+        bypassButton.refresh(fresh.values[1],fresh.revision);
+        for(size_t i=0;i<controls.size();++i)controls[i]->refresh(fresh.values[i+2],fresh.revision);
+        updateProgramControls(fresh.target.filter);repaint(0,0,getWidth(),int(getHeight()*.29)+100);
     }
     void paint(juce::Graphics& g)override{
         g.fillAll(juce::Colour(0xff171b21));
         g.setColour(juce::Colour(0xffe0e8ed));g.setFont(26.f);g.drawText("125A Z-PLANE",16,10,getWidth()-32,32,juce::Justification::centredLeft);
-        const int s=proc.status();const auto label=s==-1?"Private DSP module missing":s==-2?"Unsupported sample rate / initialization failed":s==-3?"DSP input or processing fault":s==2?"DSP active":"DSP not prepared";
-        g.setColour(s<0?juce::Colours::orange:juce::Colours::lightgrey);g.setFont(12.f);g.drawText(label,16,88,getWidth()-32,16,juce::Justification::centredLeft);
+        const int s=proc.status();const bool overload=proc.overload();
+        const auto label=s==-1?"Private DSP module missing":s==-2?"Unsupported sample rate / initialization failed":s==-3?"DSP input or processing fault":s==2?(overload?"DSP active | OUTPUT > 0 dBFS since reset":"DSP active"):"DSP not prepared";
+        g.setColour(s<0||overload?juce::Colours::orange:juce::Colours::lightgrey);g.setFont(12.f);g.drawText(label,16,88,getWidth()-32,16,juce::Justification::centredLeft);
         juce::Rectangle<float> area(16,110,float(getWidth()-32),float(int(getHeight()*.29)-16));
         g.setColour(juce::Colour(0xff0c1016));g.fillRoundedRectangle(area,4.f);
         auto plot=area.reduced(34.f,16.f);plot.removeFromBottom(10.f);
@@ -397,7 +547,7 @@ public:
         g.setFont(10.f);
         for(double db:{-48.,-36.,-24.,-12.,0.,12.,24.}){g.setColour(juce::Colour(db==0?0xff52616d:0xff27343e));g.drawHorizontalLine(int(fy(db)),plot.getX(),plot.getRight());g.setColour(juce::Colours::lightgrey);g.drawText(juce::String(int(db)),int(area.getX()),int(fy(db))-7,30,14,juce::Justification::centredRight);}
         for(double hz:{20.,50.,100.,200.,500.,1000.,2000.,5000.,10000.,20000.})if(hz<=maxHz){float x=fx(hz);g.setColour(juce::Colour(0xff27343e));g.drawVerticalLine(int(x),plot.getY(),plot.getBottom());g.setColour(juce::Colours::lightgrey);g.drawText(hz>=1000?juce::String(hz/1000.,0)+"k":juce::String(int(hz)),int(x)-17,int(plot.getBottom())+1,34,13,juce::Justification::centred);}
-        auto p=proc.controls();juce::Path path;bool started=false;
+        auto p=displayed.target;juce::Path path;bool started=false;
         for(int i=0;i<=200;++i){
             const double hz=20.*std::pow(maxHz/20.,double(i)/200.);
             const double amp=proc.response(p,hz,sr);
@@ -415,6 +565,7 @@ juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();
 namespace juce {
 bool zpSupportsRate(double rate)noexcept{return ::zpSupportedRate(rate);}
 bool zpPrepared(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->isPrepared();}
+bool zpProcessingTransition(AudioProcessor& p,bool start)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->processingTransition(start);}
 bool zpRenderSucceeded(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->lastRenderSucceeded();}
 uint64_t zpRecallRevision(AudioProcessor& p)noexcept{
     if(auto* proc=dynamic_cast<Processor*>(&p))return proc->recallRevision();

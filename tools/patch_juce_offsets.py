@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P018_LINEAR_SCHEDULE"
+marker="// 125A_P020_LINEAR_SCHEDULE"
 if marker in s:
-    print("P018 patch already applied");sys.exit(0)
-if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE", "// 125A_P012_LINEAR_SCHEDULE", "// 125A_P013_LINEAR_SCHEDULE", "// 125A_P016_LINEAR_SCHEDULE")):
+    print("P020 patch already applied");sys.exit(0)
+if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE", "// 125A_P012_LINEAR_SCHEDULE", "// 125A_P013_LINEAR_SCHEDULE", "// 125A_P016_LINEAR_SCHEDULE", "// 125A_P018_LINEAR_SCHEDULE")):
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P018_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P020_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -235,7 +235,7 @@ replace_once("""            if (pluginInstance->isSuspended())
                 if (! schedule.finishSuspended()) return false;
             }""")
 # P008: bounded, truthful state reader for the product's own bypass parameter.
-replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nbool zpPrepared (AudioProcessor&) noexcept;\nbool zpSupportsRate (double) noexcept;\nbool zpRenderSucceeded (AudioProcessor&) noexcept;\nuint64_t zpRecallRevision (AudioProcessor&) noexcept;\nbool zpBeginAutomationGroup (AudioProcessor&, uint64_t) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
+replace_once("namespace juce\n{\n\nusing namespace Steinberg;", "namespace juce\n{\n\nbool zpRestoreValidatedState (AudioProcessor&, const void*, int);\nbool zpPrepared (AudioProcessor&) noexcept;\nbool zpSupportsRate (double) noexcept;\nbool zpProcessingTransition (AudioProcessor&, bool) noexcept;\nbool zpRenderSucceeded (AudioProcessor&) noexcept;\nuint64_t zpRecallRevision (AudioProcessor&) noexcept;\nbool zpBeginAutomationGroup (AudioProcessor&, uint64_t) noexcept;\nvoid zpEndAutomationGroup (AudioProcessor&) noexcept;\n\nusing namespace Steinberg;")
 start=s.index("    void setStateInformation (const void* data, int sizeAsInt)\n")
 end=s.index("    //==============================================================================\n",start)
 s=s[:start]+r"""    bool setStateInformation (const void* data, int sizeAsInt)
@@ -383,5 +383,16 @@ replace_once("""    tresult PLUGIN_API setupProcessing (Vst::ProcessSetup& newSe
     {
         if (! zpSupportsRate (newSetup.sampleRate)) return kResultFalse;
         ScopedInSetupProcessingSetter""")
+# P020: report failed reset/start and allow retry without losing session.
+replace_once("""    tresult PLUGIN_API setProcessing (TBool state) override
+    {
+        if (! state)
+            getPluginInstance().reset();
+
+        return kResultTrue;
+    }""", """    tresult PLUGIN_API setProcessing (TBool state) override
+    {
+        return zpProcessingTransition (getPluginInstance(), state != 0) ? kResultTrue : kResultFalse;
+    }""")
 p.write_text(s,encoding="utf-8")
 print("P018 rate negotiation and P016 safety/controller/FL patch applied")
