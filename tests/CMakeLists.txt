@@ -11,3 +11,7 @@ set_target_properties(ZPlaneFaultFixture PROPERTIES OUTPUT_NAME "ZPlaneFaultEngi
 add_library(ZPlaneRouteFixture SHARED RoutingBackend.cpp)
 target_compile_features(ZPlaneRouteFixture PRIVATE cxx_std_20)
 set_target_properties(ZPlaneRouteFixture PROPERTIES OUTPUT_NAME "ZPlaneRouteEngine")
+
+add_library(ZPlaneStartFixture SHARED StartBackend.cpp)
+target_compile_features(ZPlaneStartFixture PRIVATE cxx_std_20)
+set_target_properties(ZPlaneStartFixture PROPERTIES OUTPUT_NAME "ZPlaneStartEngine")

@@ -1,4 +1,4 @@
-name: P020 consolidated correction and regression
+name: P021 lifecycle correction and regression
 on:
   push:
     branches: [develop/p003-juce-host]
@@ -66,6 +66,12 @@ jobs:
         run: |
           gh run download 46443061213 --repo challanger2000/125A-Z-Plane-VST3 --name P018-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE --dir old-p018
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch exact P020 lifecycle negative
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46513443268 --repo challanger2000/125A-Z-Plane-VST3 --name P020-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE --dir old-p020
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build patched JUCE adapter and synthetic fixture
         run: |
           cmake -S . -B build -A x64
@@ -76,7 +82,7 @@ jobs:
         run: |
           cmake -S tests/native -B oracle-build -A x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build oracle-build --config Release --target OffsetOracle StateOracle RealtimeOracle RecallOracle FaultOracle ControllerOracle RateRouteOracle StressOracle --parallel 2
+          cmake --build oracle-build --config Release --target OffsetOracle StateOracle RealtimeOracle RecallOracle FaultOracle ControllerOracle RateRouteOracle StressOracle StopRecallOracle --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compare exact stereo PCM and original wrapper negative control
         shell: pwsh
@@ -160,7 +166,7 @@ jobs:
         run: |
           cmake -S tests -B fault-build -A x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build fault-build --config Release --target ZPlaneFaultFixture ZPlaneRouteFixture --parallel 2
+          cmake --build fault-build --config Release --target ZPlaneFaultFixture ZPlaneRouteFixture ZPlaneStartFixture --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $old=Get-ChildItem old-p013 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
           $new=Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
@@ -203,6 +209,25 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or !(Select-String -Path stress-smoke.txt -Pattern 'PASS dense native host cases=495 callbacks=3960')) { throw 'Expanded stress smoke failed' }
           New-Item -ItemType Directory -Force private-tools | Out-Null
           Copy-Item $stress.FullName private-tools/
+      - name: Stop recall restart and first start on stateful lifecycle fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $old=Get-ChildItem old-p020 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $new=Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $fixture=Join-Path $PWD 'fault-build/Release/ZPlaneStartEngine.dll'
+          $gain=Join-Path $PWD 'build/Release/ZPlaneEngine.dll'
+          $oracle=Get-ChildItem oracle-build -Recurse -File -Filter StopRecallOracle.exe | Select-Object -First 1
+          if (!$old -or !$new -or !$oracle -or !(Test-Path -LiteralPath $fixture) -or !(Test-Path -LiteralPath $gain)) { throw 'Missing start oracle input' }
+          $oldModule=Join-Path $old.FullName 'Contents/x86_64-win/125A Z-Plane.vst3'
+          if ((Get-FileHash -LiteralPath $oldModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne '63cb504108094623a72c5257652f667381a39deee729a711bfbb4d9eacdce4e2') { throw 'P020 negative host hash mismatch' }
+          foreach ($b in @($old,$new)) { Copy-Item -LiteralPath $fixture -Destination (Join-Path $b.FullName 'Contents/x86_64-win/ZPlaneEngine.dll') -Force }
+          & $oracle.FullName $old.FullName old 2>&1 | Tee-Object stop-recall-old.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Old P020 detecting negative failed' }
+          & $oracle.FullName $new.FullName corrected 2>&1 | Tee-Object stop-recall-new.txt
+          if ($LASTEXITCODE -ne 0) { throw 'New stop/recall/start regression failed' }
+          Copy-Item -LiteralPath $gain -Destination (Join-Path $new.FullName 'Contents/x86_64-win/ZPlaneEngine.dll') -Force
+          Copy-Item $oracle.FullName private-tools/
       - name: Actual JUCE widget regression on production shared code
         id: gui_regression
         shell: pwsh
@@ -247,7 +272,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: P020-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE
+          name: P021-HOST-AND-CORRECTION-EVIDENCE-NOT-A-RELEASE
           path: |
             host-artifact/
             offset-results.txt
@@ -265,6 +290,8 @@ jobs:
             rate-route.txt
             stress-smoke.txt
             gui-results.txt
+            stop-recall-old.txt
+            stop-recall-new.txt
             private-tools/
             reports/
           if-no-files-found: warn

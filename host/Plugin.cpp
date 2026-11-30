@@ -2,6 +2,7 @@
 #include "StateXml.h"
 #include "StateGate.h"
 #include "OutputCheck.h"
+#include "StartBoundary.h"
 #include <optional>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -83,6 +84,7 @@ class Processor final:public juce::AudioProcessor {
     std::atomic<int> statusCode{0};
     std::atomic<double> displayRate{0};
     bool sessionActive=false, ready=false, renderOK=true, recoveryRequired=false;
+    zpStartBoundary::State startBoundary;
     std::atomic<bool> overloadSeen{false};
     zpStateGate::Gate stateGate;
     std::array<unsigned,54> guiGestureCounts{}; // message thread only
@@ -132,12 +134,12 @@ public:
         return p;
     }
     void prepareToPlay(double rate,int)override{
-        sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;displayRate.store(rate);overloadSeen.store(false);
+        startBoundary.clear();sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;displayRate.store(rate);overloadSeen.store(false);
         if(!backend.api){statusCode.store(-1);return;}
         auto p=audioControls();ready=backend.api->prepare(engine.data(),rate,&p)!=0;
         sessionActive=ready;renderOK=ready;statusCode.store(ready?2:-2);
     }
-    void releaseResources()override{sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;overloadSeen.store(false);statusCode.store(backend.api?1:-1);}
+    void releaseResources()override{startBoundary.clear();sessionActive=false;ready=false;recoveryRequired=false;renderOK=true;overloadSeen.store(false);statusCode.store(backend.api?1:-1);}
     bool isPrepared()const noexcept{return ready;}
     bool lastRenderSucceeded()const noexcept{return renderOK;}
     ZPControls audioControls(bool forced=false)noexcept{
@@ -147,13 +149,20 @@ public:
     }
     void reset()override{
         if(!sessionActive||!backend.api)return;
-        auto p=audioControls();ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0;
+        // A concurrent recall must not turn a stale fallback into a successful
+        // new-session preparation. Fail closed and allow a later valid retry.
+        const auto revision=recallRevision();
+        ready=false;
+        if(!(revision&1u)){
+            auto p=audioControls();
+            if(recallRevision()==revision)
+                ready=backend.api->prepare(engine.data(),displayRate.load(),&p)!=0
+                    &&recallRevision()==revision;
+        }
         recoveryRequired=!ready;renderOK=ready;overloadSeen.store(false);statusCode.store(ready?2:-2);
     }
     bool processingTransition(bool start)noexcept{
-        if(!sessionActive)return !start;
-        if(!start||!ready||recoveryRequired)reset();
-        return ready;
+        return startBoundary.transition(start,sessionActive,ready,recoveryRequired,[this]{reset();});
     }
     void run(juce::AudioBuffer<float>& b,bool forced)noexcept{
         juce::ScopedNoDenormals noDenormals;
