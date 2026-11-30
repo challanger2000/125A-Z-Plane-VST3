@@ -70,7 +70,7 @@ jobs:
         run: |
           cmake -S . -B build -A x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release --target ZPlane_VST3 ZPlaneSyntheticFixture GuiOracle --parallel 2
+          cmake --build build --config Release --target ZPlane_VST3 ZPlaneSyntheticFixture --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build independent Steinberg SDK native oracle
         run: |
@@ -206,6 +206,8 @@ jobs:
       - name: Actual JUCE widget regression on production shared code
         shell: pwsh
         run: |
+          cmake --build build --config Release --target GuiOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $gui=Get-ChildItem build -Recurse -File -Filter GuiOracle.exe | Select-Object -First 1
           $fixture=Get-ChildItem build -Recurse -File -Filter ZPlaneEngine.dll | Where-Object { $_.FullName -notlike '*vst3*' } | Select-Object -First 1
           if (!$gui -or !$fixture) { throw 'GUI oracle inputs missing' }

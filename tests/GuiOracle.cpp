@@ -53,8 +53,11 @@ int main(){try{
  auto* combo=dynamic_cast<juce::ComboBox*>(find(*editor,"filter"));auto* button=dynamic_cast<juce::ToggleButton*>(find(*editor,"bypass"));require(combo&&button,"selector and bypass");
  for(unsigned i=1;i<=55;++i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::downKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
  for(int i=54;i>=0;--i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::upKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
- require(button->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),1,"bypass on");
- require(button->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),0,"bypass off");
+ // Component exposes the public virtual keyboard callback. Dispatch still
+ // reaches the production RevisionToggle override (synchronous on Return).
+ auto& bypassKeyTarget=static_cast<juce::Component&>(*button);
+ require(bypassKeyTarget.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),1,"bypass on");
+ require(bypassKeyTarget.keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),0,"bypass off");
  auto spec=expected();unsigned sliders=0;
  for(size_t i=0;i<spec.size();++i){auto& d=spec[i];
   if(i==0){tabs->setCurrentTabIndex(0);set(filter,1);refresh();}
