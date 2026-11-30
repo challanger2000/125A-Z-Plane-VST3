@@ -72,8 +72,9 @@ class Processor final:public juce::AudioProcessor {
         return out;
     }
     juce::AudioProcessorValueTreeState params;
-    std::vector<std::atomic<float>*> cached;
-    std::atomic<float>* selected{},*bypass{};
+    std::vector<juce::RangedAudioParameter*> cached;
+    juce::RangedAudioParameter* selected{},*bypass{};
+    static float plain(const juce::RangedAudioParameter* p)noexcept{return p->convertFrom0to1(p->getValue());}
     alignas(zpAlignment) std::array<std::byte,zpStateCapacity> engine{};
     std::atomic<int> statusCode{0};
     std::atomic<double> displayRate{0};
@@ -89,8 +90,8 @@ class Processor final:public juce::AudioProcessor {
 public:
     Processor():AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::stereo(),true).withOutput("Output",juce::AudioChannelSet::stereo(),true)),
        params(*this,nullptr,"ZPlaneState",layout()){
-        selected=params.getRawParameterValue("filter");bypass=params.getRawParameterValue("bypass");
-        for(auto& d:definitions)cached.push_back(params.getRawParameterValue(d.id));
+        selected=params.getParameter("filter");bypass=params.getParameter("bypass");
+        for(auto& d:definitions)cached.push_back(params.getParameter(d.id));
         lastAudioControls=controls();
         statusCode.store(backend.api?1:-1);
     }
@@ -110,9 +111,9 @@ public:
     ZPControls controls(bool forceBypass=false)const noexcept{
         ZPControls p{};
         auto sane=[](float x,float fallback,float lo,float hi){return std::isfinite(x)?std::clamp(x,lo,hi):fallback;};
-        p.filter=unsigned(sane(selected->load(),0,0,55));
-        auto get=[&](size_t k){const auto& d=definitions[k];return sane(cached[k]->load(),d.initial,d.low,d.high);};
-        p.morph=get(0);p.resonance=get(1);p.mix=(forceBypass||bypass->load()>=.5f)?0.f:get(2);
+        p.filter=unsigned(sane(plain(selected),0,0,55));
+        auto get=[&](size_t k){const auto& d=definitions[k];return sane(plain(cached[k]),d.initial,d.low,d.high);};
+        p.morph=get(0);p.resonance=get(1);p.mix=(forceBypass||plain(bypass)>=.5f)?0.f:get(2);
         p.lfoRate=get(3);p.lfoDepth=get(4);p.envDepth=get(5);p.stepRate=get(6);p.stepDepth=get(7);
         for(unsigned i=0;i<8;++i)p.steps[i]=get(8+i);
         for(unsigned i=0;i<6;++i)p.dynamic[i]=int(get(16+i));
@@ -144,7 +145,7 @@ public:
     }
     void processBlock(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,false);}
     void processBlockBypassed(juce::AudioBuffer<float>& b,juce::MidiBuffer& m)override{m.clear();run(b,true);}
-    juce::AudioProcessorParameter* getBypassParameter()const override{return params.getParameter("bypass");}
+    juce::AudioProcessorParameter* getBypassParameter()const override{return bypass;}
     bool hasEditor()const override{return true;}
     juce::AudioProcessorEditor* createEditor()override;
     uint64_t recallRevision()const noexcept{return restoreEpoch.load(std::memory_order_seq_cst);}
@@ -171,9 +172,9 @@ public:
         do{
             const auto before=automationEpoch.load(std::memory_order_seq_cst);
             if((before&1u)==0){
-                values[0]=selected->load(std::memory_order_seq_cst);
-                values[1]=bypass->load(std::memory_order_seq_cst);
-                for(size_t i=0;i<cached.size();++i)values[i+2]=cached[i]->load(std::memory_order_seq_cst);
+                values[0]=plain(selected);
+                values[1]=plain(bypass);
+                for(size_t i=0;i<cached.size();++i)values[i+2]=plain(cached[i]);
                 if(automationEpoch.load(std::memory_order_seq_cst)==before){captured=true;break;}
             }
             std::this_thread::yield();
@@ -201,6 +202,7 @@ public:
         auto state=juce::ValueTree::fromXml(*xml);
         if(!state.hasType("ZPlaneState")||state.getNumChildren()!=int(definitions.size()+2))return false;
         std::array<bool,54> seen{};
+        std::array<float,54> restored{};
         for(const auto& child:state){
             if(!child.hasType("PARAM")||child.getNumChildren()!=0||!child.hasProperty("id")||!child.hasProperty("value"))return false;
             auto id=child.getProperty("id").toString();
@@ -217,7 +219,7 @@ public:
             const auto result=std::from_chars(v.data(),v.data()+v.size(),value);
             if(result.ec!=std::errc{}||result.ptr!=v.data()+v.size()||!std::isfinite(value)||value<low||value>high)return false;
             if(interval>0&&std::abs((value-low)/interval-std::round((value-low)/interval))>1.e-5f)return false;
-            seen[index]=true;
+            seen[index]=true;restored[index]=value;
         }
         if(!std::all_of(seen.begin(),seen.end(),[](bool v){return v;}))return false;
         const std::lock_guard<std::mutex> serial(restoreMutex);
@@ -234,7 +236,12 @@ public:
             Epoch(std::atomic<uint64_t>& v,std::atomic_flag& w):value(v),writer(w){value.fetch_add(1,std::memory_order_seq_cst);}
             ~Epoch(){value.fetch_add(1,std::memory_order_seq_cst);writer.clear(std::memory_order_release);}
         } transaction(restoreEpoch,parameterWriter);
-        params.replaceState(state);
+        // APVTS's listener cache intentionally does not receive audio-rate
+        // automation. Restore the authoritative parameter objects themselves.
+        selected->setValueNotifyingHost(selected->convertTo0to1(restored[0]));
+        bypass->setValueNotifyingHost(bypass->convertTo0to1(restored[1]));
+        for(size_t i=0;i<cached.size();++i)
+            cached[i]->setValueNotifyingHost(cached[i]->convertTo0to1(restored[i+2]));
         return true;
     }
     void setStateInformation(const void* data,int bytes)override{(void)restoreState(data,bytes);}
@@ -247,9 +254,11 @@ public:
 class ParamControl final:public juce::Component {
     juce::Slider slider;
     juce::Label label;
+    juce::RangedAudioParameter* parameter{};
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
 public:
     ParamControl(Processor& p,const Spec& d,bool rotary){
+        parameter=p.parameters().getParameter(d.id);
         label.setText(d.label.replace("Section ","S"),juce::dontSendNotification);
         label.setJustificationType(juce::Justification::centred);
         label.setFont(juce::Font(12.f));
@@ -265,6 +274,7 @@ public:
     }
     void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(20));slider.setBounds(b.reduced(2));}
     void title(const juce::String& s){label.setText(s,juce::dontSendNotification);}
+    void refresh(){if(parameter&&!slider.isMouseButtonDown()&&!slider.hasKeyboardFocus(true))slider.setValue(parameter->convertFrom0to1(parameter->getValue()),juce::dontSendNotification);}
 };
 class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     Processor& proc;
@@ -336,7 +346,13 @@ public:
             controls[22+s*5+j]->setBounds(x0+2,yy,x1-x0-4,yn-yy);
         }}
     }
-    void timerCallback()override{updateProgramControls();repaint(0,0,getWidth(),int(getHeight()*.29)+100);}
+    void timerCallback()override{
+        // GUI reads the authoritative atomics on the message thread, never via audio-thread listeners.
+        if(!selector.isPopupActive())selector.setSelectedId(int(proc.controls().filter)+1,juce::dontSendNotification);
+        if(!bypassButton.isDown())if(auto* p=proc.getBypassParameter())bypassButton.setToggleState(p->getValue()>=.5f,juce::dontSendNotification);
+        for(auto& c:controls)c->refresh();
+        updateProgramControls();repaint(0,0,getWidth(),int(getHeight()*.29)+100);
+    }
     void paint(juce::Graphics& g)override{
         g.fillAll(juce::Colour(0xff171b21));
         g.setColour(juce::Colour(0xffe0e8ed));g.setFont(26.f);g.drawText("125A Z-PLANE",16,10,getWidth()-32,32,juce::Justification::centredLeft);

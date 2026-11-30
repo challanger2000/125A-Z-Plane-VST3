@@ -7,10 +7,10 @@ if subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).
     raise SystemExit("Unreviewed JUCE revision")
 p=root/"modules/juce_audio_plugin_client/juce_audio_plugin_client_VST3.cpp"
 s=p.read_text(encoding="utf-8")
-marker="// 125A_P011_LINEAR_SCHEDULE"
+marker="// 125A_P012_LINEAR_SCHEDULE"
 if marker in s:
-    print("P011 patch already applied");sys.exit(0)
-if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE")):
+    print("P012 patch already applied");sys.exit(0)
+if any(m in s for m in ("// 125A_P006_OFFSET_SCHEDULE", "// 125A_P007_LINEAR_SCHEDULE", "// 125A_P008_LINEAR_SCHEDULE", "// 125A_P010_LINEAR_SCHEDULE", "// 125A_P011_LINEAR_SCHEDULE")):
     raise SystemExit("P006-patched checkout; use a clean pinned JUCE tree")
 def replace_once(a,b):
     global s
@@ -19,7 +19,7 @@ def replace_once(a,b):
 # A bounded queue cursor per parameter. Validate the entire immutable host queue
 # before delivering any point. No audio data allocation or queue sorting.
 code=r"""
-    // 125A_P011_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
+    // 125A_P012_LINEAR_SCHEDULE — VST3 linear curves including implicit point at -1.
     struct OffsetSchedule
     {
         struct Cursor
@@ -54,7 +54,10 @@ code=r"""
             }
             for (int i = 0; i < count; ++i)
                 if (pending[i].param != nullptr)
-                    setValueAndNotifyIfChanged (*pending[i].param, pending[i].value);
+                    // Stock Float/Choice/Bool setValue writes their atomic value
+                    // and calls only their empty valueChanged override. Host-originated
+                    // automation must not invoke message-thread listeners per sample.
+                    pending[i].param->setValue (pending[i].value);
             return true;
         }
 
@@ -300,4 +303,4 @@ replace_once("        return state->write (mem.getData(), (Steinberg::int32) mem
         const auto status = state->write (mem.getData(), expected, &written);
         return status == kResultTrue && written == expected ? kResultTrue : kResultFalse;""")
 p.write_text(s,encoding="utf-8")
-print("P011 recall generation and exact stream write applied")
+print("P012 direct audio parameter updates applied")
