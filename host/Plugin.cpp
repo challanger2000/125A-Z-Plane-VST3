@@ -11,6 +11,8 @@
 #include <charconv>
 #include <limits>
 #include <mutex>
+#include <chrono>
+#include <thread>
 
 namespace {
 void moduleAnchor() {}
@@ -78,6 +80,8 @@ class Processor final:public juce::AudioProcessor {
     bool ready=false;
     std::mutex restoreMutex;
     std::atomic<uint64_t> restoreEpoch{0};
+    // Single VST3 processing writer. Odd while one sample's complete queue group is applied.
+    std::atomic<uint64_t> automationEpoch{0};
     ZPControls lastAudioControls{};
     static_assert(std::atomic<uint64_t>::is_always_lock_free);
 public:
@@ -140,7 +144,40 @@ public:
     juce::AudioProcessorParameter* getBypassParameter()const override{return params.getParameter("bypass");}
     bool hasEditor()const override{return true;}
     juce::AudioProcessorEditor* createEditor()override;
-    void getStateInformation(juce::MemoryBlock& b)override{if(auto xml=params.copyState().createXml())copyXmlToBinary(*xml,b);}
+    void beginAutomationGroup()noexcept{automationEpoch.fetch_add(1,std::memory_order_seq_cst);}
+    void endAutomationGroup()noexcept{automationEpoch.fetch_add(1,std::memory_order_seq_cst);}
+    void getStateInformation(juce::MemoryBlock& b)override{
+        b.reset();
+        // State loading and serialization are non-realtime. Only these two
+        // operations share this mutex; the audio thread never takes it.
+        const std::lock_guard<std::mutex> serial(restoreMutex);
+        std::array<float,54> values{};
+        if(cached.size()+2!=values.size())return;
+        const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
+        bool captured=false;
+        do{
+            const auto before=automationEpoch.load(std::memory_order_seq_cst);
+            if((before&1u)==0){
+                values[0]=selected->load(std::memory_order_seq_cst);
+                values[1]=bypass->load(std::memory_order_seq_cst);
+                for(size_t i=0;i<cached.size();++i)values[i+2]=cached[i]->load(std::memory_order_seq_cst);
+                if(automationEpoch.load(std::memory_order_seq_cst)==before){captured=true;break;}
+            }
+            std::this_thread::yield();
+        }while(std::chrono::steady_clock::now()<limit);
+        // Fail closed rather than write a torn or stale project snapshot.
+        if(!captured)return;
+        juce::ValueTree snapshot("ZPlaneState");
+        auto add=[&](const juce::String& id,float v){
+            juce::ValueTree child("PARAM");
+            child.setProperty("id",id,nullptr);
+            child.setProperty("value",double(v),nullptr);
+            snapshot.appendChild(child,nullptr);
+        };
+        add("filter",values[0]);add("bypass",values[1]);
+        for(size_t i=0;i<definitions.size();++i)add(definitions[i].id,values[i+2]);
+        if(auto xml=snapshot.createXml())copyXmlToBinary(*xml,b);
+    }
     bool restoreState(const void* data,int bytes){
         // Validate the complete legacy APVTS XML before changing any live parameter.
         if(!data||bytes<9||bytes>1024*1024)return false;
@@ -309,6 +346,12 @@ juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();}
 namespace juce {
+void zpBeginAutomationGroup(AudioProcessor& p)noexcept{
+    if(auto* proc=dynamic_cast<Processor*>(&p))proc->beginAutomationGroup();
+}
+void zpEndAutomationGroup(AudioProcessor& p)noexcept{
+    if(auto* proc=dynamic_cast<Processor*>(&p))proc->endAutomationGroup();
+}
 bool zpRestoreValidatedState(AudioProcessor& p,const void* bytes,int size){
     auto* proc=dynamic_cast<Processor*>(&p);
     return proc&&proc->restoreState(bytes,size);

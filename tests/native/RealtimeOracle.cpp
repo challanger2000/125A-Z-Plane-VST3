@@ -78,7 +78,7 @@ void printTrace(const char* label,const Trace& t){
  std::cout<<label<<" lock attempts="<<t.calls<<" contended="<<t.contended<<" sites="<<t.used<<" overflow="<<t.overflow<<"\n";
  for(unsigned i=0;i<t.used;++i)std::cout<<"  return_RVA=0x"<<std::hex<<t.sites[i].rva<<std::dec<<" calls="<<t.sites[i].calls<<" contended="<<t.sites[i].contended<<"\n";
 }
-void run(const std::string& path){
+void run(const std::string& path,bool expectTorn){
  std::string error;auto module=Module::create(path,error);require(bool(module),"module open");
  HostApplication host;auto factory=module->getFactory();factory.setHostContext(&host);
  for(const auto& info:factory.classInfos()){
@@ -123,15 +123,16 @@ void run(const std::string& path){
    }
   }catch(...){audio.join();throw;}
   audio.join();
-  require(!err&&blocks==6000&&saves>0&&dense.overflow==0,"concurrent diagnostic incomplete");
+  require(!err&&blocks==6000&&saves>=100&&dense.overflow==0,"concurrent diagnostic incomplete");
   printTrace("Dense paired automation plus concurrent saves, 6000 callbacks",dense);
   std::cout<<"Concurrent saves="<<saves<<" torn="<<torn<<" first_morph="<<firstA<<" first_mix="<<firstB<<"\n";
   auto final=savePair(*c);require(final.first==0&&final.second==0,"final pair");
-  std::cout<<"DIAGNOSTIC "<<(torn?"REPRODUCED_INCOHERENT_STATE":"NO_TORN_STATE_OBSERVED")<<" (not release gate)\n";
+  require(expectTorn ? torn>0 : torn==0,expectTorn?"negative control failed to expose torn state":"coherent save regression failed");
+  std::cout<<(expectTorn?"PASS old torn-state negative control":"PASS all concurrent saves coherent")<<"\n";
   require(proc->setProcessing(false)==kResultOk&&c->setActive(false)==kResultOk,"deactivate");
   proc->release();require(c->terminate()==kResultOk,"terminate");return;
  }
  throw std::runtime_error("audio class absent");
 }
 }
-int main(int argc,char** argv){try{require(argc==2,"RealtimeOracle plugin.vst3");run(argv[1]);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
+int main(int argc,char** argv){try{require(argc==3,"RealtimeOracle plugin.vst3 old|new");require(std::string(argv[2])=="old"||std::string(argv[2])=="new","mode");run(argv[1],std::string(argv[2])=="old");return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
