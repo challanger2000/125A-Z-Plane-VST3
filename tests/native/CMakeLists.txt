@@ -49,3 +49,7 @@ target_compile_definitions(ControllerOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARN
 add_executable(StressOracle StressOracle.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp")
 target_link_libraries(StressOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
 target_compile_definitions(StressOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
+add_executable(RateRouteOracle RateRouteOracle.cpp)
+target_link_libraries(RateRouteOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
+target_compile_definitions(RateRouteOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)

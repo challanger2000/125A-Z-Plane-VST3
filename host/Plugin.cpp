@@ -108,7 +108,7 @@ public:
     bool isBusesLayoutSupported(const BusesLayout& b)const override{
         return b.getMainInputChannelSet()==juce::AudioChannelSet::stereo()&&b.getMainOutputChannelSet()==juce::AudioChannelSet::stereo();
     }
-    ZPControls controls(bool forceBypass=false)const noexcept{
+    ZPControls controls(bool forceBypass=false,bool forAudio=false)const noexcept{
         ZPControls p{};
         auto sane=[](float x,float fallback,float lo,float hi){return std::isfinite(x)?std::clamp(x,lo,hi):fallback;};
         p.filter=unsigned(sane(plain(selected),0,0,55));
@@ -116,8 +116,13 @@ public:
         p.morph=get(0);p.resonance=get(1);p.mix=(forceBypass||plain(bypass)>=.5f)?0.f:get(2);
         p.lfoRate=get(3);p.lfoDepth=get(4);p.envDepth=get(5);p.stepRate=get(6);p.stepDepth=get(7);
         for(unsigned i=0;i<8;++i)p.steps[i]=get(8+i);
-        for(unsigned i=0;i<6;++i)p.dynamic[i]=int(get(16+i));
-        for(unsigned i=0;i<6;++i)for(unsigned j=0;j<5;++j)p.designer[i][j]=int(get(22+i*5+j));
+        // Inactive generator fields cannot affect the current target. State and
+        // GUI still capture every field; selecting a generator reads its latest
+        // accepted values immediately (including automation while inactive).
+        if(!forAudio||(p.filter>=18&&p.filter<=21))
+            for(unsigned i=0;i<6;++i)p.dynamic[i]=int(get(16+i));
+        if(!forAudio||p.filter==22)
+            for(unsigned i=0;i<6;++i)for(unsigned j=0;j<5;++j)p.designer[i][j]=int(get(22+i*5+j));
         return p;
     }
     void prepareToPlay(double rate,int)override{
@@ -131,7 +136,7 @@ public:
     bool lastRenderSucceeded()const noexcept{return renderOK;}
     ZPControls audioControls(bool forced=false)noexcept{
         const auto before=restoreEpoch.load(std::memory_order_seq_cst);
-        if((before&1u)==0){auto candidate=controls();if(restoreEpoch.load(std::memory_order_seq_cst)==before)lastAudioControls=candidate;}
+        if((before&1u)==0){auto candidate=controls(false,true);if(restoreEpoch.load(std::memory_order_seq_cst)==before)lastAudioControls=candidate;}
         auto p=lastAudioControls;if(forced)p.mix=0;return p;
     }
     void reset()override{
@@ -408,6 +413,7 @@ juce::AudioProcessorEditor* Processor::createEditor(){return new Editor(*this);}
 }
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter(){return new Processor();}
 namespace juce {
+bool zpSupportsRate(double rate)noexcept{return ::zpSupportedRate(rate);}
 bool zpPrepared(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->isPrepared();}
 bool zpRenderSucceeded(AudioProcessor& p)noexcept{auto* x=dynamic_cast<Processor*>(&p);return x&&x->lastRenderSucceeded();}
 uint64_t zpRecallRevision(AudioProcessor& p)noexcept{

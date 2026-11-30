@@ -34,7 +34,7 @@ std::vector<char> encode(const std::string& x){std::vector<char> b(x.size()+9);u
 void edit(std::string& x,const std::string& id,const std::string& value){auto p=x.find("id=\""+id+"\"");check(p!=std::string::npos,"parameter missing");auto a=x.rfind("<PARAM",p),b=x.find("/>",p);check(a!=std::string::npos&&b!=std::string::npos,"PARAM tag");auto v=x.find("value=\"",a);check(v!=std::string::npos&&v<b,"value missing");v+=7;auto z=x.find('"',v);check(z<b,"value end");x.replace(v,z-v,value);}
 bool load(IComponent& c,std::vector<char> b){MemoryStream s(b.data(),b.size());return c.setState(&s)==kResultOk;}
 
-constexpr std::array<double,6> rates{44100,48000,88200,96000,176400,192000};
+constexpr std::array<double,9> rates{22050,32000,44100,48000,88200,96000,176400,192000,384000};
 using State=std::array<unsigned char,zpStateCapacity>;
 struct Direct{
  HMODULE dll{};const ZPApi* a{};

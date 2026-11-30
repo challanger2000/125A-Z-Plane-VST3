@@ -17,3 +17,8 @@ struct ZPApi {
 using ZPGetApi = const ZPApi* (*)();
 static_assert(sizeof(unsigned)==4 && sizeof(int)==4 && sizeof(float)==4);
 inline constexpr unsigned zpVersion=1, zpStateCapacity=8192, zpAlignment=64;
+
+// Negotiation contract; unsupported rates must be rejected during setup, not after activation.
+inline constexpr bool zpSupportedRate(double r) noexcept {
+    return r==22050.||r==32000.||r==44100.||r==48000.||r==88200.||r==96000.||r==176400.||r==192000.||r==384000.;
+}

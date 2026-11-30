@@ -7,3 +7,7 @@ set_target_properties(ZPlaneSyntheticFixture PROPERTIES OUTPUT_NAME "ZPlaneEngin
 add_library(ZPlaneFaultFixture SHARED FaultBackend.cpp)
 target_compile_features(ZPlaneFaultFixture PRIVATE cxx_std_20)
 set_target_properties(ZPlaneFaultFixture PROPERTIES OUTPUT_NAME "ZPlaneFaultEngine")
+
+add_library(ZPlaneRouteFixture SHARED RoutingBackend.cpp)
+target_compile_features(ZPlaneRouteFixture PRIVATE cxx_std_20)
+set_target_properties(ZPlaneRouteFixture PROPERTIES OUTPUT_NAME "ZPlaneRouteEngine")
