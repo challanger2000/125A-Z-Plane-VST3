@@ -5,6 +5,7 @@
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include <array>
+#include <limits>
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -43,4 +44,36 @@ void test(const std::string& path,bool old,unsigned fault,bool bypass){
  p->release();check(c->terminate()==kResultOk,"terminate");std::cout<<"PASS "<<(old?"P013 negative":"P016 positive")<<" fault="<<fault<<" bypass="<<bypass<<"\n";return;
  }throw std::runtime_error("audio class");
 }
-int main(int argc,char** argv){try{check(argc==3,"old new");for(bool bypass:{false,true})for(unsigned f:{53u,54u,55u}){test(argv[1],true,f,bypass);test(argv[2],false,f,bypass);}std::cout<<"PASS fault status, full-block silence, and exact recovery PCM; P013 negative reproduced\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
+void extended(const std::string& path,bool previous){
+ std::string err;auto m=Module::create(path,err);check(bool(m),"load");HostApplication host;auto fac=m->getFactory();fac.setHostContext(&host);
+ for(auto info:fac.classInfos())if(info.category()==kVstAudioEffectClass){
+  auto c=fac.createInstance<IComponent>(info.ID());check(bool(c)&&c->initialize(&host)==kResultOk,"init");IAudioProcessor* p=nullptr;check(c->queryInterface(IAudioProcessor::iid,reinterpret_cast<void**>(&p))==kResultOk&&p,"processor");
+  check(c->activateBus(kAudio,kInput,0,true)==kResultOk&&c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
+  ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=48000;setup.maxSamplesPerBlock=128;
+  check(p->setupProcessing(setup)==kResultOk,"setup");flush(*p,1,false);
+  check(c->setActive(true)==kResultOk&&p->setProcessing(true)==kResultOk,"start");
+  Block normal;check(p->process(normal.d)==kResultOk&&normal.normal(false),"normal");
+  flush(*p,52,false);Block high;auto result=p->process(high.d);
+  bool valid=true;for(unsigned i=0;i<128;++i)valid&=high.ol[i]==160.f&&high.orr[i]==-80.f;
+  check(previous?(result!=kResultOk&&high.silent()):(result==kResultOk&&valid),"finite high-gain classification");
+  flush(*p,1,false);Block restored;check(p->process(restored.d)==kResultOk&&restored.normal(false),"recover after finite signal");
+  flush(*p,54,false);Block bad;check(p->process(bad.d)!=kResultOk&&bad.silent(),"render failure");
+  for(int i=0;i<2;++i){flush(*p,53,false);Block b;check(p->process(b.d)!=kResultOk&&b.silent(),"failed recovery prepare");}
+  flush(*p,1,false);Block good;result=p->process(good.d);
+  check(previous?(result!=kResultOk&&good.silent()):(result==kResultOk&&good.normal(false)),"retry after repeated recovery failure");
+  check(c->setActive(false)==kResultOk,"deactivate");
+  flush(*p,1,false);check(c->setActive(true)==kResultOk&&p->setProcessing(true)==kResultOk,"fresh start");
+  flush(*p,53,false);auto stop=p->setProcessing(false);auto start=p->setProcessing(true);
+  check(previous?(stop==kResultOk&&start==kResultOk):(stop!=kResultOk&&start!=kResultOk),"truthful stop/start status");
+  flush(*p,1,false);check(p->setProcessing(true)==kResultOk,"valid restart");Block restarted;result=p->process(restarted.d);
+  check(previous?(result!=kResultOk&&restarted.silent()):(result==kResultOk&&restarted.normal(false)),"restart PCM");
+  if(!previous){
+   Block invalid;invalid.l[0]=std::numeric_limits<float>::quiet_NaN();check(p->process(invalid.d)!=kResultOk&&invalid.silent(),"nonfinite input");
+   Block clean;check(p->process(clean.d)==kResultOk&&clean.normal(false),"nonfinite input recovery");
+   check(p->setProcessing(false)==kResultOk,"valid stop");
+  }
+  check(c->setActive(false)==kResultOk,"stop active");p->release();check(c->terminate()==kResultOk,"terminate");
+  std::cout<<"PASS "<<(previous?"P018 negative finite gain muted, repeated recovery/restart stuck":"P020 finite +160/-80 FS passed exactly, repeated recovery/restart/invalid input recovered")<<"\n";return;
+ }throw std::runtime_error("class");
+}
+int main(int argc,char** argv){try{check(argc==4,"old P013, old P018, new");for(bool bypass:{false,true})for(unsigned f:{53u,54u,55u}){test(argv[1],true,f,bypass);test(argv[3],false,f,bypass);}extended(argv[2],true);extended(argv[3],false);std::cout<<"PASS fault status, full-block silence and exact recovery PCM; finite gain separated from numerical failure\n";return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

@@ -42,15 +42,33 @@ void run(const std::string& path,bool old){
   auto truncated=encode(good);truncated.pop_back();negatives.push_back(truncated);
   auto trailer=baseline;require(trailer.size()>23&&std::string(trailer.end()-15,trailer.end())=="JUCEPrivateData","private trailer");std::fill(trailer.end()-23,trailer.end()-15,char(0xff));negatives.push_back(trailer);
   negatives.push_back(std::vector<char>(1024*1024+1,'x'));
+  negatives.push_back(encode(good+"<ZPlaneState/>"));
+  negatives.push_back(encode(good+std::string("\0hidden",7)));
+  negatives.push_back(encode(good+"garbage"));
+  negatives.push_back(encode(good+"<!-- trailing -->"));
+  // Legacy JUCE framing and trailing ordinary whitespace are valid.
+  require(load(*c,encode(good+" \r\n\t"),true),"valid whitespace");
+  require(save(*c)==baseline,"whitespace changed state");
   for(size_t i=0;i<negatives.size();++i){require(!load(*c,negatives[i]),"bad state accepted");require(save(*c)==baseline,"rejected state changed component");std::cout<<"PASS invalid state rollback "<<i<<"\n";}
   IAudioProcessor* proc=nullptr;require(c->queryInterface(IAudioProcessor::iid,reinterpret_cast<void**>(&proc))==kResultOk&&proc,"processor");
   ProcessSetup setup{};setup.processMode=kRealtime;setup.sampleRate=192000;setup.symbolicSampleSize=kSample32;setup.maxSamplesPerBlock=64;
   require(proc->setupProcessing(setup)==kResultOk,"setup");
   require(proc->getTailSamples()==kInfiniteTail,"IIR tail advertised finite cutoff");
   proc->release();require(c->terminate()==kResultOk,"terminate");
-  std::cout<<"PASS valid fragmented read, eight rejected corrupt states and conservative IIR tail\n";return;
+  std::cout<<"PASS valid fragmented read, twelve rejected corrupt states and conservative IIR tail\n";return;
  }
  throw std::runtime_error("audio class absent");
 }
 }
-int main(int argc,char** argv){try{require(argc==3,"StateOracle old new");run(argv[1],true);run(argv[2],false);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}
+void suffixNegative(const std::string& path){
+ std::string err;auto module=Module::create(path,err);require(bool(module),"P018 module");
+ HostApplication host;auto fac=module->getFactory();fac.setHostContext(&host);
+ for(auto info:fac.classInfos())if(info.category()==kVstAudioEffectClass){
+  auto c=fac.createInstance<IComponent>(info.ID());require(bool(c)&&c->initialize(&host)==kResultOk,"P018 init");
+  auto good=edit(xml(save(*c)),"0.125");require(load(*c,encode(good+"<ZPlaneState/>")),"P018 second root negative not reproduced");
+  auto other=edit(good,"0.375");require(load(*c,encode(other+std::string("\0hidden",7))),"P018 embedded terminator negative not reproduced");
+  require(edit(xml(save(*c)),"0.375")==xml(save(*c)),"P018 bad state not applied");
+  require(c->terminate()==kResultOk,"P018 terminate");std::cout<<"PASS P018 accepted both malformed suffixes (negative control)\n";return;
+ }throw std::runtime_error("P018 class");
+}
+int main(int argc,char** argv){try{require(argc==4,"StateOracle old-P007 old-P018 new");run(argv[1],true);suffixNegative(argv[2]);run(argv[3],false);return 0;}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

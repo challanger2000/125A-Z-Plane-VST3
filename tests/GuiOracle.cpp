@@ -1,0 +1,91 @@
+// Actual JUCE widgets linked to production shared-code target, not a GUI model.
+// Synthetic backend only. No OS mouse dispatch/DAW or private DSP claim.
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
+#include <cmath>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+extern juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
+namespace {
+void require(bool v,const char* why){if(!v)throw std::runtime_error(why);}
+struct Spec{juce::String id;float low,high,initial,interval;};
+std::vector<Spec> expected(){
+ std::vector<Spec> s{{"morph",0,1,.5,0},{"res",0,1,.5,0},{"mix",0,1,1,0},{"lfo_rate",.01f,20,.5,0},{"lfo_depth",0,1,0,0},{"env_depth",0,1,0,0},{"step_rate",.1f,40,2,0},{"step_depth",0,1,0,0}};
+ for(int i=0;i<8;++i)s.push_back({"step"+juce::String(i),0,1,0,0});
+ int d[]{32,96,64,32,96,64};for(int i=0;i<6;++i)s.push_back({"dyn"+juce::String(i),0,127,float(d[i]),1});
+ int first[]{3,32,64,96,64};for(int i=0;i<6;++i)for(int j=0;j<5;++j)s.push_back({"designer"+juce::String(i)+"_"+juce::String(j),0,j==0?3.f:127.f,i==0?float(first[j]):0.f,1});
+ return s;
+}
+juce::RangedAudioParameter& parameter(juce::AudioProcessor& p,const juce::String& id){
+ for(auto* v:p.getParameters())if(auto* r=dynamic_cast<juce::RangedAudioParameter*>(v))if(r->paramID==id)return *r;
+ throw std::runtime_error("parameter absent");
+}
+juce::Component* find(juce::Component& c,const juce::String& id){
+ if(c.getComponentID()==id)return &c;for(auto* child:c.getChildren())if(auto* found=find(*child,id))return found;return nullptr;
+}
+template<class T> T* findType(juce::Component& c){if(auto* p=dynamic_cast<T*>(&c))return p;for(auto* ch:c.getChildren())if(auto* p=findType<T>(*ch))return p;return nullptr;}
+float plain(juce::RangedAudioParameter& p){return p.convertFrom0to1(p.getValue());}
+void set(juce::RangedAudioParameter& p,float value){p.setValueNotifyingHost(p.convertTo0to1(value));}
+void refresh(){juce::Thread::sleep(75);juce::Timer::callPendingTimersSynchronously();}
+juce::MouseEvent mouse(juce::Component& c,int flags,int clicks){
+ auto pos=c.getLocalBounds().toFloat().getCentre();auto t=juce::Time::getCurrentTime();
+ return {juce::Desktop::getInstance().getMainMouseSource(),pos,juce::ModifierKeys(flags),1.f,0.f,0.f,0.f,0.f,&c,&c,t,pos,t,clicks,false};
+}
+juce::Label& label(juce::Slider& s){
+ for(auto* ch:s.getChildren())if(auto* p=dynamic_cast<juce::Label*>(ch))return *p;throw std::runtime_error("slider text label");
+}
+void edit(juce::Slider& s,const juce::String& value,bool commit){
+ s.showTextBox();auto& l=label(s);require(l.getCurrentTextEditor()!=nullptr,"text editor open");l.getCurrentTextEditor()->setText(value,false);
+ if(commit)l.hideEditor(false);
+}
+void equal(float a,float b,const char* s){require(std::abs(a-b)<2e-5f,s);}
+}
+int main(){try{
+ juce::ScopedJuceInitialiser_GUI gui;std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());require(bool(p)&&p->getParameters().size()==54,"54 parameters");
+ p->setRateAndBufferSizeDetails(48000,64);p->prepareToPlay(48000,64);
+ auto editor=std::unique_ptr<juce::AudioProcessorEditor>(p->createEditor());require(bool(editor),"editor");
+ editor->addToDesktop(juce::ComponentPeer::windowIsTemporary);editor->setVisible(true);
+ auto* tabs=findType<juce::TabbedComponent>(*editor);require(tabs!=nullptr,"tabs");
+ auto& filter=parameter(*p,"filter");auto& bypass=parameter(*p,"bypass");
+ auto* combo=dynamic_cast<juce::ComboBox*>(find(*editor,"filter"));auto* button=dynamic_cast<juce::ToggleButton*>(find(*editor,"bypass"));require(combo&&button,"selector and bypass");
+ for(unsigned i=1;i<=55;++i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::downKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
+ for(int i=54;i>=0;--i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::upKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
+ require(button->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),1,"bypass on");
+ require(button->keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"bypass key");equal(plain(bypass),0,"bypass off");
+ auto spec=expected();unsigned sliders=0;
+ for(size_t i=0;i<spec.size();++i){auto& d=spec[i];
+  if(i==0){tabs->setCurrentTabIndex(0);set(filter,1);refresh();}
+  if(i==16){tabs->setCurrentTabIndex(1);set(filter,18);refresh();}
+  if(i==22){set(filter,22);refresh();}
+  auto* s=dynamic_cast<juce::Slider*>(find(*editor,d.id));require(s&&s->isEnabled(),"slider active");
+  auto& v=parameter(*p,d.id);equal(float(s->getMinimum()),d.low,"range low");equal(float(s->getMaximum()),d.high,"range high");equal(float(s->getInterval()),d.interval,"interval");
+  equal(v.convertFrom0to1(v.getDefaultValue()),d.initial,"parameter default");equal(float(s->getDoubleClickReturnValue()),d.initial,"slider default");
+  float alternate=d.initial==d.high?d.low:d.high;
+  s->setValue(alternate,juce::sendNotificationSync);equal(plain(v),alternate,"widget write");
+  auto down=mouse(*s,juce::ModifierKeys::ctrlModifier|juce::ModifierKeys::leftButtonModifier,1);
+  s->mouseDown(down);s->mouseUp(mouse(*s,juce::ModifierKeys::ctrlModifier,1));equal(plain(v),d.initial,"Ctrl reset");
+  s->setValue(alternate,juce::sendNotificationSync);s->mouseDoubleClick(mouse(*s,juce::ModifierKeys::leftButtonModifier,2));equal(plain(v),d.initial,"double-click reset");
+  ++sliders;
+ }
+ require(sliders==52,"52 slider coverage");
+ tabs->setCurrentTabIndex(0);set(filter,1);refresh();auto& morph=parameter(*p,"morph");auto& mix=parameter(*p,"mix");
+ auto* s=dynamic_cast<juce::Slider*>(find(*editor,"morph"));require(s,"morph");
+ edit(*s,"0.375",true);equal(plain(morph),.375f,"fresh text commit");
+ // Recall changes mix but deliberately keeps morph equal. No timer is
+ // serviced between opening text, recall, and committing the old edit.
+ set(mix,.5);juce::MemoryBlock recalled;p->getStateInformation(recalled);require(recalled.getSize()>9,"saved state");set(mix,1);refresh();
+ edit(*s,"0.875",false);p->setStateInformation(recalled.getData(),int(recalled.getSize()));
+ auto& l=label(*s);require(l.getCurrentTextEditor()!=nullptr,"same-value recall retains actual editor until commit");l.hideEditor(false);
+ equal(plain(morph),.375f,"stale text rejected");equal(plain(mix),.5f,"recall mix");
+ refresh();s->startedDragging();s->setValue(.625,juce::sendNotificationSync);equal(plain(morph),.625f,"fresh drag");
+ p->setStateInformation(recalled.getData(),int(recalled.getSize()));s->setValue(.875,juce::sendNotificationSync);s->stoppedDragging();equal(plain(morph),.375f,"stale drag rejected");
+ refresh();equal(float(s->getValue()),.375f,"visible recall feedback");
+ juce::AudioBuffer<float> audio(2,64);for(int i=0;i<64;++i){audio.setSample(0,i,.25f);audio.setSample(1,i,-.125f);}juce::MidiBuffer midi;p->processBlock(audio,midi);
+ float gain=1.f-.5f*.5f*.375f;for(int i=0;i<64;++i){equal(audio.getSample(0,i),.25f*gain,"recall left PCM");equal(audio.getSample(1,i),-.125f*gain,"recall right PCM");}
+ juce::MemoryBlock after;p->getStateInformation(after);require(after==recalled,"stale gestures altered saved state");
+ editor->removeFromDesktop();editor.reset();p->releaseResources();
+ std::cout<<"PASS actual JUCE 52 sliders range/default/write/Ctrl/double reset, 56 selector values, bypass, same-value text and drag recall, saved state and stereo PCM\n";return 0;
+ }catch(const std::exception& e){std::cerr<<"FAIL GUI "<<e.what()<<"\n";return 1;}}

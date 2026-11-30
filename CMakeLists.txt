@@ -28,3 +28,10 @@ target_link_libraries(ZPlane PRIVATE juce::juce_audio_processors juce::juce_gui_
 add_library(ZPlaneSyntheticFixture SHARED tests/SyntheticBackend.cpp)
 target_compile_features(ZPlaneSyntheticFixture PRIVATE cxx_std_20)
 set_target_properties(ZPlaneSyntheticFixture PROPERTIES OUTPUT_NAME "ZPlaneEngine")
+
+# Test executable links the exact production shared-code target; no private data.
+add_executable(GuiOracle tests/GuiOracle.cpp)
+target_link_libraries(GuiOracle PRIVATE ZPlane juce::juce_recommended_config_flags)
+target_include_directories(GuiOracle PRIVATE "${juce_SOURCE_DIR}/modules")
+target_compile_features(GuiOracle PRIVATE cxx_std_23)
+target_compile_definitions(GuiOracle PRIVATE JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX WIN32_LEAN_AND_MEAN)

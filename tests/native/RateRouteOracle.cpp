@@ -55,14 +55,31 @@ void test(const std::string& path,bool previous){
   setup.sampleRate=48000.;check(proc->setupProcessing(setup)==kResultOk,"route setup");flush(*proc,1,false);check(c->setActive(true)==kResultOk&&proc->setProcessing(true)==kResultOk,"route start");
   // Write every dormant programmable control via legal zero-frame host queues.
   ParameterChanges q(36);int ds=0,ms=0;
-  for(int i=0;i<6;++i){int v=12+i*7;ds+=v;add(q,idFor(("dyn"+std::to_string(i)).c_str()),0,v/127.);}
-  for(int i=0;i<6;++i)for(int j=0;j<5;++j){int v=j==0?1+i%3:7+i*13+j*3;ms+=v;add(q,idFor(("designer"+std::to_string(i)+"_"+std::to_string(j)).c_str()),0,v/(j==0?3.:127.));}
+  for(int i=0;i<6;++i){int v=12+i*7;ds+=(i+1)*v;add(q,idFor(("dyn"+std::to_string(i)).c_str()),0,v/127.);}
+  for(int i=0;i<6;++i)for(int j=0;j<5;++j){int v=j==0?1+i%3:7+i*13+j*3;ms+=(i*5+j+1)*v;add(q,idFor(("designer"+std::to_string(i)+"_"+std::to_string(j)).c_str()),0,v/(j==0?3.:127.));}
   ProcessData d{};d.processMode=kRealtime;d.symbolicSampleSize=kSample32;d.inputParameterChanges=&q;check(proc->process(d)==kResultOk,"dormant flush");
   expectPCM(*proc,.75f);
-  for(unsigned filter:{18u,19u,20u,21u,22u,18u}){flush(*proc,filter,false);expectPCM(*proc,.5f+float(filter==22?ms:ds)/(filter==22?8192.f:1024.f));}
-  ParameterChanges active(1);add(active,idFor("dyn0"),0,100./127.);d.inputParameterChanges=&active;check(proc->process(d)==kResultOk,"active flush");expectPCM(*proc,.5f+float(ds+88)/1024.f);
+  for(unsigned filter:{18u,19u,20u,21u,22u,18u}){flush(*proc,filter,false);expectPCM(*proc,.5f+float(filter==22?ms:ds)/1048576.f);}
+  ParameterChanges active(1);add(active,idFor("dyn0"),0,100./127.);d.inputParameterChanges=&active;check(proc->process(d)==kResultOk,"active flush");expectPCM(*proc,.5f+float(ds+88)/1048576.f);
+  // One-hot fields: each position has a unique exact binary gain.
+  // This detects every pair swap, including swaps with equal default values.
+  unsigned oneHot=0;
+  for(unsigned filter:{18u,19u,20u,21u,22u}){
+   const int count=filter==22?30:6;
+   for(int hot=0;hot<count;++hot){
+    flush(*proc,1,false);ParameterChanges fields(count);
+    for(int k=0;k<count;++k){
+     const auto name=filter==22?("designer"+std::to_string(k/5)+"_"+std::to_string(k%5)):("dyn"+std::to_string(k));
+     const double scale=filter==22&&k%5==0?3.:127.;
+     add(fields,idFor(name.c_str()),0,k==hot?1./scale:0.);
+    }
+    d.inputParameterChanges=&fields;check(proc->process(d)==kResultOk,"one-hot dormant flush");expectPCM(*proc,.75f);
+    flush(*proc,filter,false);expectPCM(*proc,.5f+float(hot+1)/1048576.f);++oneHot;
+   }
+  }
+  check(oneHot==54,"one-hot coverage");
   check(proc->setProcessing(false)==kResultOk&&c->setActive(false)==kResultOk,"route stop");
-  std::cout<<"PASS all 36 dormant generator writes retained, every programmable route receives values, active update exact stereo PCM\n";
+  std::cout<<"PASS all 36 dormant generator writes retained, every programmable route receives values, active update exact stereo PCM; 54 position-specific one-hot cases\n";
  }
  proc->release();check(c->terminate()==kResultOk,"terminate");return;
  }throw std::runtime_error("audio class");

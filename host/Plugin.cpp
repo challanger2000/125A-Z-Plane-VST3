@@ -339,8 +339,12 @@ public:
         setValue(param.convertFrom0to1(param.getValue()),juce::dontSendNotification);
         setDoubleClickReturnValue(true,d.initial,juce::ModifierKeys::ctrlModifier);configured=true;
     }
-    ~RevisionSlider()override{finish();}
+    ~RevisionSlider()override{
+        for(auto* child:getChildren())if(auto* l=dynamic_cast<juce::Label*>(child)){l->onEditorShow={};l->onEditorHide={};}
+        finish();
+    }
     void bindTextBox(){
+        ++textSerial;textStamp.reset();parsedStamp.reset();
         for(auto* child:getChildren())if(auto* l=dynamic_cast<juce::Label*>(child)){
             l->onEditorShow=[this]{++textSerial;textStamp=shown;parsedStamp.reset();};
             l->onEditorHide=[this]{

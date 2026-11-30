@@ -13,8 +13,8 @@ int prep(void* s,double rate,const ZPControls*){if(!s||!std::isfinite(rate)||rat
 int process(void* s,float* l,float* r,unsigned n,const ZPControls* p){
     if(!s||!l||!r||!p)return 0;
     float gain=p->filter?1.f-.5f*p->mix*p->morph:1.f;
-    if(p->filter>=18&&p->filter<=21){int sum=0;for(int v:p->dynamic)sum+=v;gain=.5f+float(sum)/1024.f;}
-    if(p->filter==22){int sum=0;for(auto& row:p->designer)for(int v:row)sum+=v;gain=.5f+float(sum)/8192.f;}
+    if(p->filter>=18&&p->filter<=21){int sum=0;for(int i=0;i<6;++i)sum+=(i+1)*p->dynamic[i];gain=.5f+float(sum)/1048576.f;}
+    if(p->filter==22){int sum=0;for(int i=0;i<6;++i)for(int j=0;j<5;++j)sum+=(i*5+j+1)*p->designer[i][j];gain=.5f+float(sum)/1048576.f;}
     for(unsigned i=0;i<n;++i){l[i]=std::isfinite(l[i])?l[i]*gain:0;r[i]=std::isfinite(r[i])?r[i]*gain:0;}return 1;
 }
 double response(const ZPControls* p,double,double){return p&&p->filter?1.-.5*p->mix*p->morph:1.;}
