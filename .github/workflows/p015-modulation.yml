@@ -1,0 +1,57 @@
+name: P015 native modulation QA tool (synthetic only, no plugin build)
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p015-modulation.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tool:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact P013 host
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 46335706630 --repo challanger2000/125A-Z-Plane-VST3 --name P013-HOST-AND-OFFSET-EVIDENCE-NOT-A-RELEASE --dir p013
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build only the generic oracle and synthetic fixture
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target ModulationOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Synthetic smoke and independent corrupt-reference negative control
+        shell: pwsh
+        run: |
+          python tests/native/make_synthetic_mod.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle=Get-ChildItem p013 -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $oracle=Get-ChildItem oracle-build -Recurse -File -Filter ModulationOracle.exe | Select-Object -First 1
+          $fixture=Get-ChildItem fixture-build -Recurse -File -Filter ZPlaneEngine.dll | Select-Object -First 1
+          if (!$bundle -or !$oracle -or !$fixture) { throw 'Required inputs missing' }
+          Copy-Item $fixture.FullName (Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll')
+          & $oracle.FullName $bundle.FullName (Resolve-Path bad-mod.f32).Path 2>&1 | Tee-Object negative.txt
+          if ($LASTEXITCODE -ne 1 -or !(Select-String -Path negative.txt -Pattern 'FAIL modulation PCM mismatch')) { throw 'Negative reference not detected' }
+          & $oracle.FullName $bundle.FullName (Resolve-Path synthetic-mod.f32).Path 2>&1 | Tee-Object synthetic.txt
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path synthetic.txt -Pattern 'PASS 896 modulation cases;')) { throw 'Synthetic smoke failed' }
+          New-Item -ItemType Directory -Force tool-output | Out-Null
+          Copy-Item $oracle.FullName tool-output/
+          Get-FileHash tool-output/ModulationOracle.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P015-GENERIC-MODULATION-QA
+          path: |
+            tool-output/
+            negative.txt
+            synthetic.txt
+          retention-days: 7
+          if-no-files-found: error

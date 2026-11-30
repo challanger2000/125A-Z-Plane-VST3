@@ -33,3 +33,7 @@ target_compile_definitions(RecallOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS
 add_executable(PrivateOracle PrivateOracle.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp")
 target_link_libraries(PrivateOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
 target_compile_definitions(PrivateOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
+add_executable(ModulationOracle ModulationOracle.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp")
+target_link_libraries(ModulationOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
+target_compile_definitions(ModulationOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
