@@ -1,0 +1,103 @@
+name: P028 R4 QA only - reuse R3 binaries and evidence
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p028-r4-qa.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qa:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Recover and independently verify exact R3 archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $changed=@(git diff --name-only 66103e8da1c5c8ca9015f86dd46e7f38ace8c6ef HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'Source comparison failed' }
+          $allowed=@('docs/P028-R4-READING-CHECKPOINT.md','tools/verify_r3_evidence.py','.github/workflows/p028-r4-qa.yml')
+          if (@($changed | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected source changes since R3' }
+          $meta=gh api repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15526735142 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $meta.expired -or $meta.workflow_run.id -ne 46717399657 -or $meta.workflow_run.head_sha -ne '66103e8da1c5c8ca9015f86dd46e7f38ace8c6ef' -or $meta.digest -ne 'sha256:26cc9bf48e73666cf45e0ed4904464aba3be812473dfb7ea63ffd32f929c83cf') { throw 'R3 artifact identity mismatch' }
+          curl.exe -fL --retry 2 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o r3.zip 'https://api.github.com/repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15526735142/zip'
+          if ($LASTEXITCODE -ne 0) { throw 'R3 artifact download failed' }
+          python tools/verify_r3_evidence.py r3.zip | Tee-Object r4-prior-evidence.txt
+          if ($LASTEXITCODE -ne 0) { throw 'R3 evidence verification failed' }
+          Expand-Archive r3.zip r3
+          New-Item -ItemType Directory -Force tested | Out-Null
+          Copy-Item -LiteralPath 'r3/r2/host-artifact/125A Z-Plane.vst3' -Destination tested -Recurse
+          $hostModule=Join-Path $PWD 'tested/125A Z-Plane.vst3/Contents/x86_64-win/125A Z-Plane.vst3'
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne '96a73b8ca1a3e5a7c5355434099dca42a9b13aa283ce54c3ca62251b03fa718e') { throw 'R2 module mismatch' }
+      - name: Compile only the synthetic test DLL and replay prebuilt ABI2 tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release --target ZPlaneSyntheticFixture --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle=Join-Path $PWD 'tested/125A Z-Plane.vst3'
+          $engine=Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll'
+          Copy-Item -LiteralPath 'fixture-build/Release/ZPlaneEngine.dll' -Destination $engine
+          (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content r4-synthetic-sha256.txt
+          python tests/native/make_synthetic_reference.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/native/make_synthetic_mod.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases=@(
+            @{n='StressOracle'; args=@($bundle,'smoke'); pass='^PASS dense native host cases=495 callbacks=3960 compared stereo values=506880 max error=0 max peak=\S+$'},
+            @{n='TimingOracle'; args=@($bundle,'timing-r4.csv','smoke'); pass='^PASS timing data complete matched cases=18 unpaced callbacks=288 paced groups=64 \(measurement completion only; not deadline qualification or ASIO\)$'},
+            @{n='PrivateOracle'; args=@($bundle,'synthetic-reference.f32'); pass='^PASS 672 filter/rate/profile cases; 4 additional dry cases; compared stereo values=5537792 max abs error=0; dry substitution detected for all 55 active filters$'},
+            @{n='ModulationOracle'; args=@($bundle,'synthetic-mod.f32'); pass='^PASS 896 modulation cases; 85310400 compared stereo values \(including 168000 independent checkpoint values\), max abs error=\S+$'}
+          )
+          foreach ($case in $cases) {
+            $n=$case.n
+            $arguments=$case.args
+            & (Join-Path $PWD "r3/private-tools/$n.exe") @arguments 2>&1 | Tee-Object "r4-$n.txt"
+            if ($LASTEXITCODE -ne 0 -or @(Select-String -Path "r4-$n.txt" -Pattern $case.pass).Count -ne 1 -or (Select-String -Path "r4-$n.txt" -Pattern '^FAIL(?:\s|$)')) { throw "R4 replay failed: $n" }
+          }
+          python -c "from tools.verify_r3_evidence import timing; from pathlib import Path; print('R4 timing rows, wall misses, period misses:', timing(Path('timing-r4.csv').read_text(encoding='utf-8-sig'), Path('r4-TimingOracle.txt').read_text(encoding='utf-8-sig')))"
+          if ($LASTEXITCODE -ne 0) { throw 'R4 timing matrix failed' }
+      - name: Pinned tester and validator on exact R2 host with ABI2 synthetic fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Join-Path $PWD 'tested/125A Z-Plane.vst3'
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $testers=@(Get-ChildItem tester -Recurse -File -Filter 125A_Plugin_Tester.exe)
+          if ($testers.Count -ne 1) { throw 'Missing or ambiguous tester' }
+          New-Item -ItemType Directory -Force reports | Out-Null
+          [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path reports).Path,'Process')
+          $hostModule=Join-Path $bundle 'Contents/x86_64-win/125A Z-Plane.vst3'
+          $engine=Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll'
+          $expected=(Get-Content r3/host-sha256.txt -Raw).Trim()
+          $expectedEngine=(Get-Content r4-synthetic-sha256.txt -Raw).Trim()
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedEngine) { throw 'Module identity changed before test' }
+          $proc=Start-Process -FilePath $testers[0].FullName -ArgumentList @('--portable-test',('"' + $bundle + '"')) -PassThru
+          if (!$proc.WaitForExit(720000)) { taskkill.exe /PID $proc.Id /T /F; throw 'Headless tester timed out' }
+          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedEngine) { throw 'Tested module identity changed' }
+          python tools/verify_qa.py reports $bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Strict report gate failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P028-R4-EXACT-R2-HOST-SYNTHETIC-QA-NOT-A-RELEASE
+          path: |
+            r3/
+            r4-*.txt
+            timing-r4.csv
+            reports/
+            fixture-build/Release/ZPlaneEngine.dll
+          if-no-files-found: warn
+          retention-days: 7
