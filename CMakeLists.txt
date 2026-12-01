@@ -41,3 +41,8 @@ add_library(ZPlaneSwapGainFixture SHARED tests/SyntheticBackend.cpp)
 target_compile_features(ZPlaneSwapGainFixture PRIVATE cxx_std_20)
 target_compile_definitions(ZPlaneSwapGainFixture PRIVATE ZP_TEST_SWAP_GAINS=1)
 set_target_properties(ZPlaneSwapGainFixture PROPERTIES OUTPUT_NAME "ZPlaneSwappedGainEngine")
+
+# Portable production-header state framing preflight, including legacy/current formats.
+add_executable(StateXmlOracle tests/StateXmlOracle.cpp)
+target_include_directories(StateXmlOracle PRIVATE host)
+target_compile_features(StateXmlOracle PRIVATE cxx_std_20)

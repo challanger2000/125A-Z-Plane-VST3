@@ -1,4 +1,4 @@
-name: P028 R1 consolidated Windows host and targeted QA
+name: P028 R2 consolidated Windows host and targeted QA
 on:
   push:
     branches: [develop/p003-juce-host]
@@ -17,6 +17,10 @@ jobs:
         run: |
           cmake -S . -B build -A x64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target StateXmlOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $PWD 'build/Release/StateXmlOracle.exe') 2>&1 | Tee-Object state-framing.txt
+          if ($LASTEXITCODE -ne 0) { throw 'State framing preflight failed' }
           cmake --build build --config Release --target ZPlane_VST3 ZPlaneSyntheticFixture ZPlaneSwapGainFixture GuiOracle --parallel 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build native tools without private DSP or references
@@ -84,11 +88,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: P028-R1-HOST-AND-QA-NOT-A-RELEASE
+          name: P028-R2-HOST-AND-QA-NOT-A-RELEASE
           path: |
             host-artifact/
             host-hashes.txt
             private-tools/
+            state-framing.txt
             gain-positive.txt
             gain-negative.txt
             gain-recheck.txt

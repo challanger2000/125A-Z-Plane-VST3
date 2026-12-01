@@ -92,7 +92,7 @@ class Processor final:public juce::AudioProcessor {
     zpStartBoundary::State startBoundary;
     std::atomic<bool> overloadSeen{false};
     zpStateGate::Gate stateGate;
-    std::array<unsigned,56> guiGestureCounts{}; // message thread only
+    std::array<unsigned,zpStateXml::currentCount> guiGestureCounts{}; // message thread only
     std::atomic<uint64_t> restoreEpoch{0};
     // Recall and one audio automation group are mutually exclusive writers.
     std::atomic_flag parameterWriter=ATOMIC_FLAG_INIT;
@@ -216,7 +216,7 @@ public:
         // operations share this mutex; the audio thread never takes it.
         auto serial=stateGate.acquire();
         if(!serial||(recallRevision()&1u))return;
-        std::array<float,56> values{};
+        std::array<float,zpStateXml::currentCount> values{};
         if(cached.size()+2!=values.size())return;
         const auto limit=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
         bool captured=false;
@@ -253,10 +253,10 @@ public:
         auto xml=getXmlFromBinary(data,bytes);if(!xml)return false;
         auto state=juce::ValueTree::fromXml(*xml);
         if(!state.hasType("ZPlaneState"))return false;
-        const bool legacy=state.getNumChildren()==54;
+        const bool legacy=state.getNumChildren()==int(zpStateXml::legacyCount);
         if(!legacy&&state.getNumChildren()!=int(definitions.size()+2))return false;
-        std::array<bool,56> seen{};
-        std::array<float,56> restored{};
+        std::array<bool,zpStateXml::currentCount> seen{};
+        std::array<float,zpStateXml::currentCount> restored{};
         for(const auto& child:state){
             if(!child.hasType("PARAM")||child.getNumChildren()!=0||!child.hasProperty("id")||!child.hasProperty("value"))return false;
             auto id=child.getProperty("id").toString();
@@ -276,8 +276,8 @@ public:
             seen[index]=true;restored[index]=value;
         }
         // A legacy state must contain every old ID and neither new ID.
-        if(!std::all_of(seen.begin(),seen.begin()+54,[](bool v){return v;}))return false;
-        if(legacy?(seen[54]||seen[55]):(!seen[54]||!seen[55]))return false;
+        if(!std::all_of(seen.begin(),seen.begin()+zpStateXml::legacyCount,[](bool v){return v;}))return false;
+        for(auto i=zpStateXml::legacyCount;i<zpStateXml::currentCount;++i)if(seen[i]==legacy)return false;
         // Missing legacy trims migrate to unity (0 dB), not arbitrary compensation.
         auto serial=stateGate.acquire();
         if(!serial||!stateGate.canRestore(restoreEpoch))return false;
@@ -325,7 +325,7 @@ public:
         const bool ok=guiWrite(parameter,value,stamp);
         endGuiGesture(parameter);return ok;
     }
-    struct GuiSnapshot {uint64_t revision=1;std::array<float,56> values{};ZPControls target{};};
+    struct GuiSnapshot {uint64_t revision=1;std::array<float,zpStateXml::currentCount> values{};ZPControls target{};};
     bool guiSnapshot(GuiSnapshot& result)const noexcept{
         for(unsigned attempt=0;attempt<3;++attempt){
             GuiSnapshot candidate;

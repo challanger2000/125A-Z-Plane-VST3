@@ -1,8 +1,9 @@
 #pragma once
 #include <string_view>
-// Strict framing for the existing 54-PARAM state. No hidden terminators,
+// Strict framing for legacy 54-PARAM and current 56-PARAM states. No hidden terminators,
 // unconsumed second roots, DTD, processing instructions or comments.
 namespace zpStateXml {
+inline constexpr unsigned legacyCount=54, currentCount=56;
 struct Cursor {
  std::string_view rest;
  static constexpr bool space(char c)noexcept{return c==' '||c=='\t'||c=='\n'||c=='\r';}
@@ -23,12 +24,16 @@ inline bool complete(std::string_view payload)noexcept{
  Cursor c{payload};c.take("\xef\xbb\xbf");c.ws();
  c.take("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");c.ws();
  if(!c.take("<ZPlaneState"))return false;c.ws();if(!c.take(">"))return false;
- for(unsigned i=0;i<54;++i){
-  c.ws();if(!c.take("<PARAM")||c.rest.empty()||!Cursor::space(c.rest.front()))return false;
+ unsigned count=0;
+ for(;;){
+  c.ws();if(c.rest.starts_with("</ZPlaneState"))break;
+  if(count==currentCount||!c.take("<PARAM")||c.rest.empty()||!Cursor::space(c.rest.front()))return false;
+  ++count;
   std::string_view first,second;c.ws();if(!c.attr(first)||c.rest.empty()||!Cursor::space(c.rest.front()))return false;
   c.ws();if(!c.attr(second)||first==second)return false;c.ws();
   if(!c.take("/>")){if(!c.take(">"))return false;c.ws();if(!c.take("</PARAM"))return false;c.ws();if(!c.take(">"))return false;}
  }
+ if(count!=legacyCount&&count!=currentCount)return false;
  c.ws();if(!c.take("</ZPlaneState"))return false;c.ws();if(!c.take(">"))return false;c.ws();return c.rest.empty();
 }
 }
