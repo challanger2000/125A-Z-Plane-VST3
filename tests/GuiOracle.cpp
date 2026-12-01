@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 #include "../host/GuiStyle.h"
-#include "../host/MetalPanel.hpp"
+#include "../host/MetalPanelJUCE.hpp"
 extern juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 namespace {
 void require(bool v,const char* why){if(!v)throw std::runtime_error(why);}
@@ -107,6 +107,19 @@ int main(){try{
   require(combo->getBottom()==prev->getBottom()&&combo->getBottom()==next->getBottom(),"selector row baseline");
  }
  editor->setSize(800,656);
+ // Verify the actual production tile's backing storage and every pixel.
+ // Local test objects only; not a persistent graphics cache.
+ for(auto base:{juce::Colour(0xff17191c),juce::Colour(0xff242629)}){
+  auto tile=zpMetal::makeTile(base);
+  require(tile.isValid()&&tile.getWidth()==12&&tile.getHeight()==12,"metal tile geometry");
+  require(tile.getPixelData()->createType()->getTypeID()==juce::SoftwareImageType{}.getTypeID(),"metal tile is not software storage");
+  for(int y=0;y<12;++y)for(int x=0;x<12;++x){
+   int d=zpMetal::shade(x,y);
+   auto ch=[d](int v){return juce::uint8(juce::jlimit(0,255,v+d));};
+   require(tile.getPixelAt(x,y)==juce::Colour(ch(base.getRed()),ch(base.getGreen()),ch(base.getBlue())),"metal tile pixel changed");
+  }
+ }
+ std::cout<<"PASS two software metal tiles, 288 exact pixels\n";
  for(int y=-24;y<24;++y)for(int x=-24;x<24;++x){require(zpMetal::shade(x,y)==zpMetal::shade(x+12,y)&&zpMetal::shade(x,y)==zpMetal::shade(x+1,y-1),"metal periodic diagonal profile");}
  tabs->setCurrentTabIndex(0);set(filter,1);refresh();auto& morph=parameter(*p,"morph");auto& mix=parameter(*p,"mix");
  auto* s=dynamic_cast<juce::Slider*>(find(*editor,"morph"));require(s,"morph");

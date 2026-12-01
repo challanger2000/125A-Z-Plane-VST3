@@ -3,7 +3,8 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 namespace zpMetal {
 inline juce::Image makeTile(juce::Colour base) {
-    juce::Image tile(juce::Image::RGB, tileSize, tileSize, false);
+    // Editor-owned CPU pixels only: do not retain native graphics resources in a tile.
+    juce::Image tile(juce::Image::RGB, tileSize, tileSize, false, juce::SoftwareImageType{});
     for (int y=0; y<tileSize; ++y) for (int x=0; x<tileSize; ++x) {
         const int d=shade(x,y);
         auto channel=[d](int c){return static_cast<juce::uint8>(juce::jlimit(0,255,c+d));};

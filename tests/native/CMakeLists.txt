@@ -65,3 +65,7 @@ target_compile_definitions(StopRecallOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARN
 add_executable(GainOracle GainOracle.cpp "${vst3sdk_SOURCE_DIR}/public.sdk/source/common/memorystream.cpp")
 target_link_libraries(GainOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces)
 target_compile_definitions(GainOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+
+add_executable(EditorUnloadOracle EditorUnloadOracle.cpp)
+target_link_libraries(EditorUnloadOracle PRIVATE Vst3WinModule sdk_hosting sdk_common base pluginterfaces user32)
+target_compile_definitions(EditorUnloadOracle PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
