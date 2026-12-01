@@ -1,0 +1,100 @@
+name: P029 remaining stress and matched timing tools only
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p029-targeted-tools.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qa:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Confirm product source unchanged and retrieve exact existing host
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $changed=@(git diff --name-only fe929d7f9a228b1549a0b83fbbf228f4ad68eb84 HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'Source comparison failed' }
+          $allowed=@('tests/native/StressOracle.cpp','tests/native/TimingOracle.cpp','docs/P029-TARGETED-HEADROOM-TIMING.md','.github/workflows/p029-targeted-tools.yml')
+          if (@($changed | Where-Object { $_ -notin $allowed }).Count -ne 0) { throw 'Unexpected changes' }
+          $artifacts=@(
+            @{id=15533364387;run=46731850544;sha='43a7c7f7872b9a9133c213fb962cf0fca9cad7bf563e0bfc787fe8dd5b428f68';dir='p029'},
+            @{id=15525478591;run=46720593609;sha='7d5a9ef23519478a0d0a47c9539d41c0499abb51deb4979947f847b71ac8d758';dir='r4'}
+          )
+          foreach ($a in $artifacts) {
+            $id=$a.id
+            $meta=gh api "repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/$id" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $meta.expired -or $meta.workflow_run.id -ne $a.run -or $meta.digest -ne ('sha256:'+$a.sha)) { throw 'Artifact identity' }
+            $zip=$a.dir+'.zip'
+            curl.exe -fL --retry 2 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o $zip "https://api.github.com/repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/$id/zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $a.sha) { throw 'Archive identity' }
+            Expand-Archive -LiteralPath $zip -DestinationPath $a.dir
+          }
+          $bundle='p029/host-artifact/125A Z-Plane.vst3'
+          $hostModule=Join-Path $bundle 'Contents/x86_64-win/125A Z-Plane.vst3'
+          $fixture='r4/fixture-build/Release/ZPlaneEngine.dll'
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1e40779c748dba03ae07df0cfeb28b885feefb0306127d7797d19ec84ae1a00d') { throw 'Host changed' }
+          if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4a46de514d292fd665bb51f80ad77776dc5c421741b3e56c8d79bb0d2093c206') { throw 'Fixture changed' }
+          Copy-Item -LiteralPath $fixture -Destination (Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll')
+      - name: Build only the two new diagnostic tools
+        shell: pwsh
+        run: |
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target StressOracle TimingOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash oracle-build/Release/StressOracle.exe,oracle-build/Release/TimingOracle.exe -Algorithm SHA256 | Format-List | Out-File tool-hashes.txt
+      - name: Full remaining stress on synthetic fixture
+        shell: pwsh
+        run: |
+          $bundle=Join-Path $PWD 'p029/host-artifact/125A Z-Plane.vst3'
+          & (Join-Path $PWD 'oracle-build/Release/StressOracle.exe') $bundle remaining 2>&1 | Tee-Object remaining.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Remaining diagnostic failed' }
+          if (@(Select-String -Path remaining.txt -Pattern '^DIAGNOSTIC ONLY: strict 1485-case stress omitted').Count -ne 1 -or @(Select-String -Path remaining.txt -Pattern '^PASS 192 pulse cases;').Count -ne 1 -or @(Select-String -Path remaining.txt -Pattern '^PASS warm bypass dry exact;').Count -ne 1 -or @(Select-String -Path remaining.txt -Pattern '^PASS dense native host cases=495 callbacks=126720 compared stereo values=16220160 max error=0 max peak=\S+$').Count -ne 1 -or @(Select-String -Path remaining.txt -SimpleMatch 'PASS dense headroom scalar samples above 1 FS=0').Count -ne 1 -or (Select-String -Path remaining.txt -Pattern '^FAIL')) { throw 'Remaining diagnostic coverage incomplete' }
+      - name: Matched split timing data on synthetic fixture
+        shell: pwsh
+        run: |
+          $bundle=Join-Path $PWD 'p029/host-artifact/125A Z-Plane.vst3'
+          & (Join-Path $PWD 'oracle-build/Release/TimingOracle.exe') $bundle split.csv split 2>&1 | Tee-Object split.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Split diagnostic failed' }
+          if (@(Select-String -Path split.txt -Pattern '^SPLIT rate=').Count -ne 4 -or @(Select-String -Path split.txt -SimpleMatch 'PASS split timing data complete 4 matched host/direct configurations, 4096 group records').Count -ne 1 -or (Select-String -Path split.txt -Pattern '^FAIL')) { throw 'Split summary coverage incomplete' }
+          @'
+          import csv,math
+          from pathlib import Path
+          with open('split.csv',newline='',encoding='utf-8-sig') as f: rows=list(csv.DictReader(f))
+          expected={(m,str(r),'2','4',str(b)) for m in ['split-host-moderate','split-host-dense','split-direct-moderate','split-direct-dense'] for r in [48000,96000] for b in range(512)}
+          keys=[tuple(x[k] for k in ['mode','rate','filter','instances','block']) for x in rows]
+          assert len(keys)==len(expected)==4096 and set(keys)==expected
+          for x in rows:
+              budget,wall,cycles,late,complete=[float(x[k]) for k in ['budget_us','wall_us','thread_cycles','start_late_us','complete_us']]
+              assert all(math.isfinite(v) and v>=0 for v in [budget,wall,cycles,late,complete])
+              assert abs(budget-64000000/int(x['rate']))<.00001 and late==0 and complete==wall
+          print('PASS exact 4096-key split measurement matrix, not deadline qualification')
+          '@ | Set-Content verify-split.py
+          python verify-split.py | Tee-Object split-verify.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Split CSV validation failed' }
+          $hostModule=Join-Path $bundle 'Contents/x86_64-win/125A Z-Plane.vst3'
+          $engine=Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll'
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne '1e40779c748dba03ae07df0cfeb28b885feefb0306127d7797d19ec84ae1a00d' -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4a46de514d292fd665bb51f80ad77776dc5c421741b3e56c8d79bb0d2093c206') { throw 'Test identity changed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P029-TARGETED-QA-TOOLS-SYNTHETIC-NOT-A-RELEASE
+          path: |
+            oracle-build/Release/StressOracle.exe
+            oracle-build/Release/TimingOracle.exe
+            tool-hashes.txt
+            remaining.txt
+            split.txt
+            split.csv
+            split-verify.txt
+            verify-split.py
+          if-no-files-found: warn
+          retention-days: 7
