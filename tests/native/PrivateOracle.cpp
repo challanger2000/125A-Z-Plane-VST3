@@ -1,3 +1,4 @@
+#include "DirectABI.h"
 // Generic acceptance runner: references and the plugin are external inputs.
 // CI exercises only a public synthetic fixture. Original-derived data is never committed.
 #include "LocalFixture.h"
@@ -35,7 +36,7 @@ bool equivalent(float a,float b){return std::isfinite(a)&&std::isfinite(b)&&std:
 void compare(const Audio& got,const Audio& expected,const char* stage){for(size_t i=0;i<got.size();++i){if(!equivalent(got[i],expected[i])){std::cerr<<"sample="<<i<<" got="<<got[i]<<" expected="<<expected[i]<<" stage="<<stage<<"\n";throw std::runtime_error("PCM mismatch");}maximumError=std::max(maximumError,std::abs(double(got[i])-expected[i]));++compared;}}
 struct Direct{
  HMODULE dll{};const ZPApi* a{};
- explicit Direct(const std::filesystem::path& p){dll=LoadLibraryExW(p.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);check(dll!=nullptr,"load engine");auto get=reinterpret_cast<ZPGetApi>(GetProcAddress(dll,"zp_get_api"));check(get!=nullptr,"get ABI");a=get();check(a&&a->version==1&&a->size==sizeof(ZPApi)&&a->stateBytes>0&&a->stateBytes<=zpStateCapacity&&a->alignment>0&&zpAlignment%a->alignment==0&&a->prepare&&a->process&&a->response&&a->name,"ABI");}
+ explicit Direct(const std::filesystem::path& p){dll=LoadLibraryExW(p.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);check(dll!=nullptr,"load engine");auto get=reinterpret_cast<ZPGetApi>(GetProcAddress(dll,"zp_get_api"));check(get!=nullptr,"get ABI");a=get();check(zpNative::compatible(a),"ABI");}
  ~Direct(){if(dll)FreeLibrary(dll);}
  Audio render(double rate,const ZPControls& p){alignas(zpAlignment) std::array<unsigned char,zpStateCapacity> state{};check(a->prepare(state.data(),rate,&p)!=0,"native prepare");std::array<float,Frames> l{},r{};for(unsigned n=0;n<Frames;++n)input(n,l[n],r[n]);check(a->process(state.data(),l.data(),r.data(),Frames,&p)!=0,"native process");Audio out{};for(unsigned i=0;i<Frames;++i){out[2*i]=l[i];out[2*i+1]=r[i];}return out;}
 };

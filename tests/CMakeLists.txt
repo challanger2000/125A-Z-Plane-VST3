@@ -15,3 +15,6 @@ set_target_properties(ZPlaneRouteFixture PROPERTIES OUTPUT_NAME "ZPlaneRouteEngi
 add_library(ZPlaneStartFixture SHARED StartBackend.cpp)
 target_compile_features(ZPlaneStartFixture PRIVATE cxx_std_20)
 set_target_properties(ZPlaneStartFixture PROPERTIES OUTPUT_NAME "ZPlaneStartEngine")
+
+add_executable(AbiContractOracle AbiContractOracle.cpp)
+target_compile_features(AbiContractOracle PRIVATE cxx_std_20)

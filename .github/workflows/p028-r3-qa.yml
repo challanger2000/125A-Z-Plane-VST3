@@ -1,0 +1,121 @@
+name: P028 R3 QA only - reuse exact R2 Windows host
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p028-r3-qa.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qa:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover immutable R2 evidence and unchanged host
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $meta=gh api repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15523549371 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $meta.expired -or $meta.workflow_run.id -ne 46713904788 -or $meta.workflow_run.head_sha -ne 'b638ef4c4931d7025b6dd903454dde1378d113d4' -or $meta.digest -ne 'sha256:269eb9c83397797541eadc3d02517db4306dff58bf6475d8dd8d839cf199bac3') { throw 'R2 artifact identity mismatch' }
+          curl.exe -fL --retry 2 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/vnd.github+json" -o r2.zip 'https://api.github.com/repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15523549371/zip'
+          if ($LASTEXITCODE -ne 0) { throw 'R2 artifact download failed' }
+          if ((Get-FileHash r2.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '269eb9c83397797541eadc3d02517db4306dff58bf6475d8dd8d839cf199bac3') { throw 'R2 artifact digest mismatch' }
+          Expand-Archive r2.zip r2
+          $bundle=@(Get-ChildItem r2/host-artifact -Recurse -Directory -Filter '125A Z-Plane.vst3')
+          if ($bundle.Count -ne 1) { throw 'R2 host bundle missing or ambiguous' }
+          if (Test-Path -LiteralPath (Join-Path $bundle[0].FullName 'Contents/x86_64-win/ZPlaneEngine.dll')) { throw 'R2 archive is not host-only' }
+          if (!(Select-String -Path r2/gui-results.txt -SimpleMatch 'PASS actual JUCE 54 sliders') -or !(Select-String -Path r2/gain-positive.txt -SimpleMatch 'PASS exported VST3 gain transport') -or !(Select-String -Path r2/gain-recheck.txt -SimpleMatch 'PASS exported VST3 gain transport') -or !(Select-String -Path r2/state-framing.txt -SimpleMatch '3404 checks, 0 failures')) { throw 'Missing R2 positive evidence' }
+          New-Item -ItemType Directory -Force tested,private-tools,prior-r2-evidence | Out-Null
+          Copy-Item -LiteralPath $bundle[0].FullName -Destination tested -Recurse
+          Copy-Item r2/private-tools/*.exe private-tools/
+          Copy-Item r2/*.txt prior-r2-evidence/
+          $module=Join-Path $bundle[0].FullName 'Contents/x86_64-win/125A Z-Plane.vst3'
+          (Get-FileHash -LiteralPath $module -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content host-sha256.txt
+          Get-Content host-sha256.txt
+      - name: Build only ABI preflight and synthetic fixture (no JUCE)
+        shell: pwsh
+        run: |
+          cmake -S tests -B fixture-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build fixture-build --config Release --target AbiContractOracle ZPlaneSyntheticFixture --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $PWD 'fixture-build/Release/AbiContractOracle.exe') 2>&1 | Tee-Object abi-preflight.txt
+          if ($LASTEXITCODE -ne 0) { throw 'ABI contract preflight failed' }
+      - name: Compile only the four corrected test executables
+        shell: pwsh
+        run: |
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target StressOracle TimingOracle PrivateOracle ModulationOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($n in @('StressOracle','TimingOracle','PrivateOracle','ModulationOracle')) {
+            Copy-Item -LiteralPath "oracle-build/Release/$n.exe" -Destination "private-tools/$n.exe" -Force
+          }
+      - name: Verify all four old ABI failures and all four corrected tools on exact R2 host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Join-Path $PWD 'tested/125A Z-Plane.vst3'
+          $fixture=Join-Path $PWD 'fixture-build/Release/ZPlaneEngine.dll'
+          Copy-Item -LiteralPath $fixture -Destination (Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll') -Force
+          python tests/native/make_synthetic_reference.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/native/make_synthetic_mod.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases=@(
+            @{n='StressOracle'; args=@($bundle,'smoke'); pass='PASS dense native host cases=495 callbacks=3960'},
+            @{n='TimingOracle'; args=@($bundle,'timing-smoke.csv','smoke'); pass='PASS timing data complete matched cases=27'},
+            @{n='PrivateOracle'; args=@($bundle,'synthetic-reference.f32'); pass='PASS 672 filter/rate/profile cases'},
+            @{n='ModulationOracle'; args=@($bundle,'synthetic-mod.f32'); pass='PASS 896 modulation cases'}
+          )
+          $failed=$false
+          foreach ($case in $cases) {
+            $n=$case.n
+            $arguments=$case.args
+            & (Join-Path $PWD "r2/private-tools/$n.exe") @arguments 2>&1 | Tee-Object "old-$n.txt"
+            if ($LASTEXITCODE -ne 1 -or !(Select-String -Path "old-$n.txt" -Pattern '^FAIL ABI\s*$')) { Write-Host "Missing detecting old ABI failure: $n"; $failed=$true }
+            & (Join-Path $PWD "private-tools/$n.exe") @arguments 2>&1 | Tee-Object "new-$n.txt"
+            if ($LASTEXITCODE -ne 0 -or !(Select-String -Path "new-$n.txt" -SimpleMatch $case.pass)) { Write-Host "Corrected oracle failed: $n"; $failed=$true }
+          }
+          if ($failed) { throw 'ABI migration oracle gate failed' }
+      - name: Pinned tester and validator on exact R2 host with ABI2 synthetic fixture
+        if: ${{ !cancelled() && success() }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Join-Path $PWD 'tested/125A Z-Plane.vst3'
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $tester=Get-ChildItem tester -Recurse -File -Filter 125A_Plugin_Tester.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force reports | Out-Null
+          [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path reports).Path,'Process')
+          $hostModule=Join-Path $bundle 'Contents/x86_64-win/125A Z-Plane.vst3'
+          $expected=(Get-Content host-sha256.txt -Raw).Trim()
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Host identity changed before test' }
+          $proc=Start-Process -FilePath $tester.FullName -ArgumentList @('--portable-test',('"' + $bundle + '"')) -PassThru
+          if (!$proc.WaitForExit(720000)) { taskkill.exe /PID $proc.Id /T /F; throw 'Headless tester timed out' }
+          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Tested module identity changed' }
+          python tools/verify_qa.py reports $bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Strict report gate failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P028-R3-EXACT-R2-HOST-AND-QA-NOT-A-RELEASE
+          path: |
+            r2/host-artifact/
+            host-sha256.txt
+            prior-r2-evidence/
+            private-tools/
+            abi-preflight.txt
+            old-*Oracle.txt
+            new-*Oracle.txt
+            timing-smoke.csv
+            reports/
+          if-no-files-found: warn
+          retention-days: 7

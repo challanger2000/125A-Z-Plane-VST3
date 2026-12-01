@@ -1,3 +1,4 @@
+#include "DirectABI.h"
 // Generic acceptance runner: references and the plugin are external inputs.
 // CI exercises only a public synthetic fixture. Original-derived data is never committed.
 #include "../../host/EngineABI.h"
@@ -40,7 +41,7 @@ bool load(IComponent& c,std::vector<char> b){MemoryStream s(b.data(),b.size());r
 using State=std::array<unsigned char,zpStateCapacity>;
 struct Direct{
  HMODULE dll{};const ZPApi* a{};
- explicit Direct(const std::filesystem::path& p){dll=LoadLibraryExW(p.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);check(dll!=nullptr,"load DSP");auto get=reinterpret_cast<ZPGetApi>(GetProcAddress(dll,"zp_get_api"));check(get!=nullptr,"ABI symbol");a=get();check(a&&a->version==1&&a->size==sizeof(ZPApi)&&a->stateBytes>0&&a->stateBytes<=zpStateCapacity&&a->alignment>0&&zpAlignment%a->alignment==0&&a->prepare&&a->process,"ABI");}
+ explicit Direct(const std::filesystem::path& p){dll=LoadLibraryExW(p.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);check(dll!=nullptr,"load DSP");auto get=reinterpret_cast<ZPGetApi>(GetProcAddress(dll,"zp_get_api"));check(get!=nullptr,"ABI symbol");a=get();check(zpNative::compatible(a),"ABI");}
  ~Direct(){if(dll)FreeLibrary(dll);}
 };
 ZPControls fixture(unsigned f){ZPControls p{};p.filter=f;p.morph=p.resonance=.5f;p.mix=1;p.lfoRate=20;p.stepRate=40;const int dd[]={32,96,64,32,96,64};std::memcpy(p.dynamic,dd,sizeof dd);const int row[]={3,32,64,96,64};std::memcpy(p.designer[0],row,sizeof row);return p;}
