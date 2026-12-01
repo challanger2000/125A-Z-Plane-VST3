@@ -1,0 +1,127 @@
+name: P029 software Carbon and Windows unload
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p029-software-unload.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  host:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Recover immutable R2 host and R4 synthetic fixture
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $meta=gh api repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15525478591 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $meta.expired -or $meta.workflow_run.id -ne 46720593609 -or $meta.workflow_run.head_sha -ne 'deeed296f26b0b1dd4b246c363dab1f7a6c07443' -or $meta.digest -ne 'sha256:7d5a9ef23519478a0d0a47c9539d41c0499abb51deb4979947f847b71ac8d758') { throw 'R4 artifact identity mismatch' }
+          curl.exe -fL --retry 2 -H "Authorization: Bearer $env:GH_TOKEN" -H 'Accept: application/vnd.github+json' -o r4.zip 'https://api.github.com/repos/challanger2000/125A-Z-Plane-VST3/actions/artifacts/15525478591/zip'
+          if ($LASTEXITCODE -ne 0) { throw 'R4 download failed' }
+          if ((Get-FileHash r4.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne '7d5a9ef23519478a0d0a47c9539d41c0499abb51deb4979947f847b71ac8d758') { throw 'R4 archive mismatch' }
+          Expand-Archive r4.zip r4
+          $fixture='r4/fixture-build/Release/ZPlaneEngine.dll'
+          if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash.ToLowerInvariant() -ne '4a46de514d292fd665bb51f80ad77776dc5c421741b3e56c8d79bb0d2093c206') { throw 'Synthetic fixture mismatch' }
+          New-Item -ItemType Directory -Force baseline,candidate,host-artifact | Out-Null
+          Copy-Item -LiteralPath 'r4/r3/r2/host-artifact/125A Z-Plane.vst3' -Destination baseline -Recurse
+          $oldModule='baseline/125A Z-Plane.vst3/Contents/x86_64-win/125A Z-Plane.vst3'
+          if ((Get-FileHash -LiteralPath $oldModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne '96a73b8ca1a3e5a7c5355434099dca42a9b13aa283ce54c3ca62251b03fa718e') { throw 'Baseline host mismatch' }
+          Copy-Item -LiteralPath $fixture -Destination 'baseline/125A Z-Plane.vst3/Contents/x86_64-win/ZPlaneEngine.dll'
+      - name: Build once, only changed host and lifecycle tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ZPlane_VST3 GuiOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target EditorUnloadOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundles=@(Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3')
+          if ($bundles.Count -ne 1) { throw 'Ambiguous VST3 output' }
+          Copy-Item -LiteralPath $bundles[0].FullName -Destination host-artifact -Recurse
+          Copy-Item -LiteralPath $bundles[0].FullName -Destination candidate -Recurse
+          'ABI2 HOST ONLY, NO ORIGINAL DSP, NOT A RELEASE' | Set-Content host-artifact/NOT-A-RELEASE.txt
+          Copy-Item -LiteralPath 'r4/fixture-build/Release/ZPlaneEngine.dll' -Destination 'candidate/125A Z-Plane.vst3/Contents/x86_64-win/ZPlaneEngine.dll'
+          Copy-Item -LiteralPath 'r4/fixture-build/Release/ZPlaneEngine.dll' -Destination 'build/Release/ZPlaneEngine.dll'
+          $hostModule='candidate/125A Z-Plane.vst3/Contents/x86_64-win/125A Z-Plane.vst3'
+          (Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content candidate-sha256.txt
+          (Get-FileHash -LiteralPath 'oracle-build/Release/EditorUnloadOracle.exe' -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content unload-oracle-sha256.txt
+      - name: Compare old and new actual VST3 unload and child process exit
+        shell: pwsh
+        run: |
+          python tools/verify_editor_unload.py (Join-Path $PWD 'oracle-build/Release/EditorUnloadOracle.exe') (Join-Path $PWD 'baseline/125A Z-Plane.vst3') (Join-Path $PWD 'candidate/125A Z-Plane.vst3') | Tee-Object unload-summary.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Native module unload or detecting negative failed' }
+      - name: Actual JUCE GUI storage, pixel, interaction and gain regression
+        shell: pwsh
+        run: |
+          python -c "import subprocess,pathlib,sys; p=subprocess.run([str(pathlib.Path('build/Release/GuiOracle.exe').resolve())],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120); pathlib.Path('gui-results.txt').write_bytes(p.stdout); print(p.stdout.decode(errors='replace')); sys.exit(p.returncode)"
+          if ($LASTEXITCODE -ne 0 -or @(Select-String -Path gui-results.txt -SimpleMatch 'PASS two software metal tiles, 288 exact pixels').Count -ne 1 -or @(Select-String -Path gui-results.txt -SimpleMatch 'PASS actual JUCE 54 sliders').Count -ne 1) { throw 'GUI storage or interaction regression' }
+          $bundle=Join-Path $PWD 'candidate/125A Z-Plane.vst3'
+          & (Join-Path $PWD 'r4/r3/private-tools/GainOracle.exe') $bundle 2>&1 | Tee-Object gain-results.txt
+          if ($LASTEXITCODE -ne 0 -or @(Select-String -Path gain-results.txt -SimpleMatch 'PASS exported VST3 gain transport, mix, bypass, legacy migration, rejected partial state and stop/recall PCM').Count -ne 1) { throw 'Gain transport regression' }
+      - name: Reuse ABI2 native synthetic stress and reference tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Join-Path $PWD 'candidate/125A Z-Plane.vst3'
+          python tests/native/make_synthetic_reference.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/native/make_synthetic_mod.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cases=@(
+            @{n='StressOracle'; args=@($bundle,'smoke'); pass='^PASS dense native host cases=495 callbacks=3960 compared stereo values=506880 max error=0 max peak=\S+$'},
+            @{n='PrivateOracle'; args=@($bundle,'synthetic-reference.f32'); pass='^PASS 672 filter/rate/profile cases; 4 additional dry cases; compared stereo values=5537792 max abs error=0; dry substitution detected for all 55 active filters$'},
+            @{n='ModulationOracle'; args=@($bundle,'synthetic-mod.f32'); pass='^PASS 896 modulation cases; 85310400 compared stereo values \(including 168000 independent checkpoint values\), max abs error=\S+$'}
+          )
+          foreach ($case in $cases) {
+            $n=$case.n
+            $arguments=$case.args
+            & (Join-Path $PWD "r4/r3/private-tools/$n.exe") @arguments 2>&1 | Tee-Object "p029-$n.txt"
+            if ($LASTEXITCODE -ne 0 -or @(Select-String -Path "p029-$n.txt" -Pattern $case.pass).Count -ne 1 -or (Select-String -Path "p029-$n.txt" -Pattern '^FAIL(?:\s|$)')) { throw "Synthetic regression: $n" }
+          }
+      - name: Pinned tester and validator
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Join-Path $PWD 'candidate/125A Z-Plane.vst3'
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $testers=@(Get-ChildItem tester -Recurse -File -Filter 125A_Plugin_Tester.exe)
+          if ($testers.Count -ne 1) { throw 'Missing or ambiguous tester' }
+          New-Item -ItemType Directory -Force reports | Out-Null
+          [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path reports).Path,'Process')
+          $hostModule=Join-Path $bundle 'Contents/x86_64-win/125A Z-Plane.vst3'
+          $engine=Join-Path $bundle 'Contents/x86_64-win/ZPlaneEngine.dll'
+          $expected=(Get-Content candidate-sha256.txt -Raw).Trim()
+          $expectedEngine='4a46de514d292fd665bb51f80ad77776dc5c421741b3e56c8d79bb0d2093c206'
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedEngine) { throw 'Module identity changed before test' }
+          $proc=Start-Process -FilePath $testers[0].FullName -ArgumentList @('--portable-test',('"' + $bundle + '"')) -PassThru
+          if (!$proc.WaitForExit(720000)) { taskkill.exe /PID $proc.Id /T /F; throw 'Headless tester timed out' }
+          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
+          if ((Get-FileHash -LiteralPath $hostModule -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected -or (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedEngine) { throw 'Tested module identity changed' }
+          python tools/verify_qa.py reports $bundle
+          if ($LASTEXITCODE -ne 0) { throw 'Strict report gate failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P029-SOFTWARE-TILE-HOST-AND-UNLOAD-QA-NOT-A-RELEASE
+          path: |
+            host-artifact/
+            candidate-sha256.txt
+            unload-*.txt
+            oracle-build/Release/EditorUnloadOracle.exe
+            gui-results.txt
+            gain-results.txt
+            p029-*.txt
+            reports/
+          if-no-files-found: warn
+          retention-days: 7
