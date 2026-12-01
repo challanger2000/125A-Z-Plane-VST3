@@ -88,6 +88,7 @@ struct Instance{
  IAudioProcessor* proc=nullptr;
  std::vector<std::unique_ptr<Prepared>> blocks;
  std::vector<std::array<ZPControls,64>> directControls;
+ std::vector<std::array<float,64>> directInput;
  ~Instance(){if(proc){proc->setProcessing(false);c->setActive(false);proc->release();}if(c)c->terminate();}
 };
 uint64_t hashPCM(uint64_t h,float v){uint32_t x;std::memcpy(&x,&v,4);for(int i=0;i<4;++i){h^=(x>>(8*i))&255;h*=1099511628211ULL;}return h;}
@@ -106,13 +107,13 @@ template<class M> uint64_t measure(const M& module,HostApplication& host,Direct&
   check(load(*inst->c,encode(x)),"state");check(inst->c->activateBus(kAudio,kInput,0,true)==kResultOk&&inst->c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
   ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=rate;setup.maxSamplesPerBlock=64;
   check(inst->proc->setupProcessing(setup)==kResultOk&&inst->c->setActive(true)==kResultOk&&inst->proc->setProcessing(true)==kResultOk,"active");
-  std::mt19937 g(1234);inst->blocks.reserve(count);if(split)inst->directControls.resize(count);
+  std::mt19937 g(1234);inst->blocks.reserve(count);if(split){inst->directControls.resize(count);inst->directInput.resize(count);}
   for(unsigned b=0;b<count;++b){
    auto v=std::make_unique<Prepared>(rate,b);
    for(unsigned i=0;i<64;++i){
     if(!moderate||i==0){p.morph=float(g()%1025)/1024;p.resonance=float(g()%1025)/1024;add(v->q,idFor("morph"),i,p.morph);add(v->q,idFor("res"),i,p.resonance);}
     v->l[i]=v->el[i]=(!moderate&&b>=32)?0:float(int(g()%2001)-1000)*.00001f;
-    if(split)inst->directControls[b][i]=p;
+    if(split){inst->directControls[b][i]=p;inst->directInput[b][i]=v->l[i];}
     check(d.a->process(st.data(),v->el.data()+i,v->er.data()+i,1,&p)!=0,"reference");
    }
    inst->blocks.push_back(std::move(v));
@@ -160,8 +161,8 @@ template<class M> uint64_t measure(const M& module,HostApplication& host,Direct&
   auto directCpuStart=thread100ns();
   for(unsigned b=0;b<count;++b){
    auto c0=cycles();auto t=Clock::now();
-   for(unsigned j=0;j<4;++j){auto& v=*instances[j]->blocks[b];auto& dest=directOut[size_t(b)*4+j];
-    for(unsigned i=0;i<64;++i){dest[2*i]=v.l[i];dest[2*i+1]=v.r[i];check(d.a->process(aligned[j].data(),&dest[2*i],&dest[2*i+1],1,&instances[j]->directControls[b][i])!=0,"split direct process");}
+   for(unsigned j=0;j<4;++j){auto& dest=directOut[size_t(b)*4+j];
+    for(unsigned i=0;i<64;++i){dest[2*i]=instances[j]->directInput[b][i];dest[2*i+1]=0.f;check(d.a->process(aligned[j].data(),&dest[2*i],&dest[2*i+1],1,&instances[j]->directControls[b][i])!=0,"split direct process");}
    }
    auto end=Clock::now();auto c1=cycles();directTimes[b]={us(end-t),0.,us(end-t),c1-c0};
   }
