@@ -32,6 +32,8 @@ struct Frame final:IPlugFrame{
  uint32 PLUGIN_API release() override {return --refs;}
  tresult PLUGIN_API resizeView(IPlugView* view,ViewRect* size) override {return view&&size?view->onSize(size):kInvalidArgument;}
 };
+BOOL CALLBACK countChild(HWND,LPARAM p){++*reinterpret_cast<unsigned*>(p);return TRUE;}
+unsigned children(HWND w){unsigned count=0;EnumChildWindows(w,countChild,reinterpret_cast<LPARAM>(&count));return count;}
 struct Window{
  HWND h=CreateWindowExW(0,L"STATIC",L"125A lifecycle test",WS_OVERLAPPEDWINDOW|WS_VISIBLE,0,0,1100,900,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
  Window(){require(h!=nullptr,"host HWND");}
@@ -66,13 +68,14 @@ void exercise(const std::string& path,bool pin,const std::filesystem::path& dll,
      auto* view=ctrl->createView(ViewType::kEditor);require(view,"editor create");
      require(view->setFrame(&frame)==kResultOk,"frame");
      require(view->isPlatformTypeSupported(kPlatformTypeHWND)==kResultTrue&&view->attached(window.h,kPlatformTypeHWND)==kResultOk,"HWND attached");
-     InvalidateRect(window.h,nullptr,TRUE);UpdateWindow(window.h);pump(180);
+     require(children(window.h)>0,"no attached child HWND");
+     RedrawWindow(window.h,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN);pump(180);
      ViewRect size{};require(view->getSize(&size)==kResultOk&&size.getWidth()>0&&size.getHeight()>0,"editor size");
      size.right=size.left+1000;size.bottom=size.top+820;
      require(view->checkSizeConstraint(&size)==kResultOk&&view->onSize(&size)==kResultOk,"editor resize");pump(180);
      require(view->removed()==kResultOk,"editor removed");
      require(view->setFrame(nullptr)==kResultOk,"frame clear");view->release();pump(100);
-     require(frame.refs==1,"frame reference leak");
+     require(frame.refs==1,"frame reference leak");require(children(window.h)==0,"child HWND remains after removal");
      std::cout<<"VIEW round="<<round<<" cycle="<<n<<" removed"<<std::endl;
     }
     require(proc->setProcessing(false)==kResultOk&&comp->setActive(false)==kResultOk,"stop");
