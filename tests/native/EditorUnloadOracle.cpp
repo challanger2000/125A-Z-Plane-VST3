@@ -49,7 +49,7 @@ void exercise(const std::string& path,bool pin,const std::filesystem::path& dll,
    for(auto info:factory.classInfos())if(info.category()==kVstAudioEffectClass){
     auto comp=factory.createInstance<IComponent>(info.ID());require(bool(comp)&&comp->initialize(&host)==kResultOk,"component init");
     TUID ctrlId{};require(comp->getControllerClassId(ctrlId)==kResultOk,"controller class ID");
-    auto ctrl=factory.createInstance<IEditController>(FUID::fromTUID(ctrlId));require(bool(ctrl)&&ctrl->initialize(&host)==kResultOk,"controller init");
+    auto ctrl=factory.createInstance<IEditController>(VST3::UID::fromTUID(ctrlId));require(bool(ctrl)&&ctrl->initialize(&host)==kResultOk,"controller init");
     IConnectionPoint *a=nullptr,*b=nullptr;
     require(comp->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&a))==kResultOk&&a,"component connection");
     require(ctrl->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&b))==kResultOk&&b,"controller connection");
