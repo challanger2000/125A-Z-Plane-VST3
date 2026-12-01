@@ -17,7 +17,7 @@ inline void paint(juce::Graphics& g, const juce::Image& tile) {
     g.fillAll();
 }
 class Panel final : public juce::Component {
-    const juce::Image tile = makeTile(juce::Colour(0xff191b1d));
+    const juce::Image tile = makeTile(juce::Colour(0xff242629));
 public:
     void paint(juce::Graphics& g) override { zpMetal::paint(g,tile); }
 };

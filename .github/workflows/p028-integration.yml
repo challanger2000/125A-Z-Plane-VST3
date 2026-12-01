@@ -1,4 +1,4 @@
-name: P028 consolidated Windows host and targeted QA
+name: P028 R1 consolidated Windows host and targeted QA
 on:
   push:
     branches: [develop/p003-juce-host]
@@ -12,6 +12,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build patched JUCE host and GUI fixtures
+        id: build_host
         shell: pwsh
         run: |
           cmake -S . -B build -A x64
@@ -53,6 +54,7 @@ jobs:
           Copy-Item oracle-build/Release/*.exe private-tools/
           Get-ChildItem host-artifact -Recurse -File | Get-FileHash -Algorithm SHA256 | Format-List | Out-File host-hashes.txt
       - name: Actual JUCE GUI regression
+        if: ${{ !cancelled() && steps.build_host.outcome == 'success' }}
         shell: pwsh
         run: |
           & (Join-Path $PWD 'build/Release/GuiOracle.exe') 2>&1 | Tee-Object gui-results.txt
@@ -82,7 +84,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: P028-HOST-AND-QA-NOT-A-RELEASE
+          name: P028-R1-HOST-AND-QA-NOT-A-RELEASE
           path: |
             host-artifact/
             host-hashes.txt

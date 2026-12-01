@@ -8,6 +8,8 @@
 #include <memory>
 #include <stdexcept>
 #include <vector>
+#include "../host/GuiStyle.h"
+#include "../host/MetalPanel.hpp"
 extern juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter();
 namespace {
 void require(bool v,const char* why){if(!v)throw std::runtime_error(why);}
@@ -81,6 +83,31 @@ int main(){try{
   ++sliders;
  }
  require(sliders==54,"54 slider coverage");
+ // Inspect the real child textbox layout at both supported size extremes.
+ // For every grid row compare baseline and size, not only configured style values.
+ for(int width:{800,1600}){
+  editor->setSize(width,width*82/100);
+  for(int page:{0,1}){
+   tabs->setCurrentTabIndex(page);set(filter,page?22:1);refresh();
+   for(int first: (page?std::vector<int>{16,22,23,24,25,26}:std::vector<int>{0,8})){
+    int baseline=-1;
+    const int stride=first>=22?5:1,count=page?6:8;
+    for(int k=0;k<count;++k){
+     auto* v=dynamic_cast<juce::Slider*>(find(*editor,spec[first+k*stride].id));require(v,"layout slider");
+     auto& field=label(*v);const auto bounds=editor->getLocalArea(&field,field.getLocalBounds());
+     require(bounds.getWidth()==64&&bounds.getHeight()==20,"uniform actual value field");
+     if(baseline<0)baseline=bounds.getBottom();else require(bounds.getBottom()==baseline,"value field baseline");
+     require(v->findColour(juce::Slider::textBoxBackgroundColourId)==combo->findColour(juce::ComboBox::backgroundColourId),"field background");
+     require(v->findColour(juce::Slider::textBoxOutlineColourId)==combo->findColour(juce::ComboBox::outlineColourId),"field outline");
+    }
+   }
+  }
+  for(int i:{52,53}){auto* v=dynamic_cast<juce::Slider*>(find(*editor,spec[i].id));require(v,"gain layout");auto& f=label(*v);require(f.getWidth()==64&&f.getHeight()==20,"gain field size");}
+  require(combo->getHeight()==20&&prev->getHeight()==20&&next->getHeight()==20,"selector row height");
+  require(combo->getBottom()==prev->getBottom()&&combo->getBottom()==next->getBottom(),"selector row baseline");
+ }
+ editor->setSize(800,656);
+ for(int y=-24;y<24;++y)for(int x=-24;x<24;++x){require(zpMetal::shade(x,y)==zpMetal::shade(x+12,y)&&zpMetal::shade(x,y)==zpMetal::shade(x+1,y-1),"metal periodic diagonal profile");}
  tabs->setCurrentTabIndex(0);set(filter,1);refresh();auto& morph=parameter(*p,"morph");auto& mix=parameter(*p,"mix");
  auto* s=dynamic_cast<juce::Slider*>(find(*editor,"morph"));require(s,"morph");
  // Separate gain route with a discriminating synthetic transfer, then legacy migration.

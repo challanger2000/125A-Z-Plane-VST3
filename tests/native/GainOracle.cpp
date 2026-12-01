@@ -6,6 +6,8 @@
 #include "pluginterfaces/vst/ivstcomponent.h"
 #include "pluginterfaces/vst/ivstaudioprocessor.h"
 #include "pluginterfaces/vst/ivsteditcontroller.h"
+#include "pluginterfaces/vst/ivstmessage.h"
+#include <set>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -32,13 +34,29 @@ void render(IAudioProcessor& proc,float gain){
 }
 int main(int argc,char**argv){try{
  ck(argc==2,"bundle");std::string error;auto m=Module::create(argv[1],error);ck(bool(m),"load");HostApplication host;auto fac=m->getFactory();fac.setHostContext(&host);
- for(auto info:fac.classInfos())if(info.category()==kVstComponentControllerClass){
-  auto ctrl=fac.createInstance<IEditController>(info.ID());ck(bool(ctrl)&&ctrl->initialize(&host)==kResultOk,"controller init");
-  ck(ctrl->getParameterCount()==56,"56 parameter IDs");unsigned found=0;for(int32 i=0;i<ctrl->getParameterCount();++i){ParameterInfo p{};ck(ctrl->getParameterInfo(i,p)==kResultOk,"parameter info");if(p.id==idFor("input_gain")||p.id==idFor("output_gain"))++found;}
-  ck(found==2,"new parameter IDs");ck(ctrl->terminate()==kResultOk,"controller terminate");
- }
  for(auto info:fac.classInfos())if(info.category()==kVstAudioEffectClass){
   auto c=fac.createInstance<IComponent>(info.ID());ck(bool(c)&&c->initialize(&host)==kResultOk,"component init");
+  bool checkedController=false;
+  for(auto ci:fac.classInfos())if(ci.category()==kVstComponentControllerClass){
+   auto ctrl=fac.createInstance<IEditController>(ci.ID());ck(bool(ctrl)&&ctrl->initialize(&host)==kResultOk,"controller init");
+   IConnectionPoint *a=nullptr,*b=nullptr;
+   ck(c->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&a))==kResultOk&&a&&ctrl->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&b))==kResultOk&&b,"connection points");
+   const auto before=ctrl->getParameterCount();
+   ck(a->connect(b)==kResultOk&&b->connect(a)==kResultOk,"connect");
+   std::cout<<"Controller parameter count before connection="<<before<<" after="<<ctrl->getParameterCount()<<"\n";
+   ck(ctrl->getParameterCount()==56,"56 connected parameter IDs");
+   std::set<ParamID> actual;
+   for(int32 i=0;i<ctrl->getParameterCount();++i){ParameterInfo p{};ck(ctrl->getParameterInfo(i,p)==kResultOk,"parameter info");ck(actual.insert(p.id).second,"duplicate ID");}
+   std::set<ParamID> expected;
+   for(auto id:{"filter","bypass","morph","res","mix","lfo_rate","lfo_depth","env_depth","step_rate","step_depth","input_gain","output_gain"})expected.insert(idFor(id));
+   for(int i=0;i<8;++i)expected.insert(idFor(("step"+std::to_string(i)).c_str()));
+   for(int i=0;i<6;++i)expected.insert(idFor(("dyn"+std::to_string(i)).c_str()));
+   for(int i=0;i<6;++i)for(int j=0;j<5;++j)expected.insert(idFor(("designer"+std::to_string(i)+"_"+std::to_string(j)).c_str()));
+   ck(expected.size()==56&&expected==actual,"all 56 exact parameter IDs");
+   ck(b->disconnect(a)==kResultOk&&a->disconnect(b)==kResultOk,"disconnect");
+   a->release();b->release();ck(ctrl->terminate()==kResultOk,"controller terminate");checkedController=true;break;
+  }
+  ck(checkedController,"controller missing");
   IAudioProcessor* proc=nullptr;ck(c->queryInterface(IAudioProcessor::iid,reinterpret_cast<void**>(&proc))==kResultOk&&proc,"processor");
   ck(c->activateBus(kAudio,kInput,0,true)==kResultOk&&c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
   ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=48000;setup.maxSamplesPerBlock=64;

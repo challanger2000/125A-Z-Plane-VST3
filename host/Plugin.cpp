@@ -5,6 +5,7 @@
 #include "StartBoundary.h"
 #include "ControlText.h"
 #include "MetalPanelJUCE.hpp"
+#include "GuiStyle.h"
 #include <optional>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -381,6 +382,7 @@ public:
     void lookAndFeelChanged()override{juce::Slider::lookAndFeelChanged();if(configured)bindTextBox();}
     double getValueFromText(const juce::String& value)override{
         if(textStamp)parsedStamp=textStamp;
+        if(value.trim()==getTextFromValue(getValue()))return getValue();
         double plain=0.;return zpText::parse(value.toStdString(),textUnit,getMinimum(),getMaximum(),plain)?plain:getValue();
     }
     juce::String getTextFromValue(double v)override{return juce::String(zpText::format(v,textUnit));}
@@ -490,17 +492,17 @@ public:
         label.setText(d.label.replace("Section ","S"),juce::dontSendNotification);
         label.setJustificationType(juce::Justification::centred);
         label.setFont(juce::Font(12.f));
-        label.setColour(juce::Label::textColourId,juce::Colour(0xffc7d1dc));
+        label.setColour(juce::Label::textColourId,juce::Colour(zpGui::labelText));
         addAndMakeVisible(label);addAndMakeVisible(slider);
         const bool dense=d.id.startsWith("designer");
         slider.setSliderStyle((dense||compact)?juce::Slider::LinearHorizontal:(rotary?juce::Slider::RotaryHorizontalVerticalDrag:juce::Slider::LinearVertical));
-        slider.setTextBoxStyle((dense||compact)?juce::Slider::TextBoxRight:juce::Slider::TextBoxBelow,false,dense?38:compact?68:64,20);
+        slider.setTextBoxStyle((dense||compact)?juce::Slider::TextBoxRight:juce::Slider::TextBoxBelow,false,zpGui::fieldWidth,zpGui::fieldHeight);
         slider.setDoubleClickReturnValue(true,d.initial,juce::ModifierKeys::ctrlModifier);
         slider.setName(d.label);
         slider.setTooltip(d.label+" — double click or Ctrl-click to reset");
         slider.bindTextBox();
     }
-    void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(compact?16:20));slider.setBounds(b.reduced(2));}
+    void resized()override{auto b=getLocalBounds();label.setBounds(b.removeFromTop(zpGui::labelHeight));slider.setBounds(b.reduced(zpGui::inset,0));}
     void title(const juce::String& s){label.setText(s,juce::dontSendNotification);}
     void refresh(float normalized,uint64_t revision){slider.refresh(normalized,revision);}
 };
@@ -510,7 +512,8 @@ class Editor final:public juce::AudioProcessorEditor,private juce::Timer {
     RevisionCombo selector;
     RevisionNavButton previous{selector,-1},next{selector,1};
     RevisionToggle bypassButton;
-    const juce::Image faceplate=zpMetal::makeTile(juce::Colour(0xff17191b));
+    const juce::Image faceplate=zpMetal::makeTile(juce::Colour(0xff17191c));
+    const juce::Image headerPlate=zpMetal::makeTile(juce::Colour(0xff242629));
     juce::TabbedComponent tabs{juce::TabbedButtonBar::TabsAtTop};
     zpMetal::Panel mainPage,programPage;
     std::vector<std::unique_ptr<ParamControl>> controls;
@@ -532,11 +535,14 @@ public:
         look.setColour(juce::Slider::thumbColourId,juce::Colour(0xffc6d5de));
         look.setColour(juce::Slider::trackColourId,juce::Colour(0xff4aadb4));
         look.setColour(juce::Slider::backgroundColourId,juce::Colour(0xff303840));
-        look.setColour(juce::Slider::textBoxBackgroundColourId,juce::Colour(0xff161c22));
-        look.setColour(juce::Slider::textBoxOutlineColourId,juce::Colour(0xff424a51));
-        look.setColour(juce::Slider::textBoxTextColourId,juce::Colour(0xffe6edf2));
-        look.setColour(juce::ComboBox::backgroundColourId,juce::Colour(0xff242e36));
-        look.setColour(juce::ComboBox::textColourId,juce::Colour(0xffe6edf2));
+        look.setColour(juce::Slider::textBoxBackgroundColourId,juce::Colour(zpGui::fieldBackground));
+        look.setColour(juce::Slider::textBoxOutlineColourId,juce::Colour(zpGui::fieldOutline));
+        look.setColour(juce::Slider::textBoxTextColourId,juce::Colour(zpGui::fieldText));
+        look.setColour(juce::ComboBox::backgroundColourId,juce::Colour(zpGui::fieldBackground));
+        look.setColour(juce::ComboBox::outlineColourId,juce::Colour(zpGui::fieldOutline));
+        look.setColour(juce::ComboBox::textColourId,juce::Colour(zpGui::fieldText));
+        look.setColour(juce::TextButton::buttonColourId,juce::Colour(zpGui::fieldBackground));
+        look.setColour(juce::TextButton::textColourOffId,juce::Colour(zpGui::fieldText));
         setLookAndFeel(&look);
         auto* choices=dynamic_cast<juce::AudioParameterChoice*>(proc.parameters().getParameter("filter"));
         if(choices)for(int i=0;i<choices->choices.size();++i)selector.addItem(juce::String(i)+"/55 - "+choices->choices[i],i+1);
@@ -556,11 +562,12 @@ public:
     ~Editor()override{stopTimer();tabs.clearTabs();setLookAndFeel(nullptr);}
     void resized()override{
         const int w=getWidth(),h=getHeight(),displayHeight=int(h*.29);
-        previous.setBounds(16,54,28,32);selector.setBounds(48,54,w-222,32);next.setBounds(w-170,54,32,32);bypassButton.setBounds(w-127,54,112,32);
+        const int fieldY=60,fieldH=zpGui::fieldHeight;
+        previous.setBounds(16,fieldY,28,fieldH);selector.setBounds(48,fieldY,w-222,fieldH);next.setBounds(w-170,fieldY,32,fieldH);bypassButton.setBounds(w-127,fieldY,112,fieldH);
         controls[52]->setBounds(w-316,4,150,46);controls[53]->setBounds(w-158,4,150,46);
         tabs.setBounds(12,displayHeight+102,w-24,h-displayHeight-116);
         auto arrange=[&](juce::Component& page,unsigned first,unsigned count,int y,int ht){
-            const int width=page.getWidth();for(unsigned i=0;i<count;++i){int x0=int(i)*width/int(count),x1=int(i+1)*width/int(count);controls[first+i]->setBounds(x0+3,y,x1-x0-6,ht);}
+            const int width=page.getWidth();for(unsigned i=0;i<count;++i){int x0=int(i)*width/int(count),x1=int(i+1)*width/int(count);controls[first+i]->setBounds(x0+zpGui::gap/2,y,x1-x0-zpGui::gap,ht);}
         };
         const int mh=mainPage.getHeight();
         arrange(mainPage,0,8,2,mh*49/100);arrange(mainPage,8,8,mh*50/100,mh*49/100);
@@ -570,7 +577,7 @@ public:
         const int pw=programPage.getWidth();
         for(unsigned s=0;s<6;++s){int x0=int(s)*pw/6,x1=int(s+1)*pw/6;for(unsigned j=0;j<5;++j){
             int yy=ph/3+int(j)*(ph-ph/3)/5,yn=ph/3+int(j+1)*(ph-ph/3)/5;
-            controls[22+s*5+j]->setBounds(x0+2,yy,x1-x0-4,yn-yy);
+            controls[22+s*5+j]->setBounds(x0+zpGui::gap/2,yy,x1-x0-zpGui::gap,yn-yy);
         }}
     }
     void timerCallback()override{
@@ -584,6 +591,7 @@ public:
     }
     void paint(juce::Graphics& g)override{
         zpMetal::paint(g,faceplate);
+        {juce::Graphics::ScopedSaveState save(g);g.reduceClipRegion(0,0,getWidth(),100);zpMetal::paint(g,headerPlate);}
         g.setColour(juce::Colour(0xffe0e8ed));g.setFont(26.f);g.drawText("125A Z-PLANE",16,10,getWidth()-350,32,juce::Justification::centredLeft);
         const int s=proc.status();const bool overload=proc.overload();
         const auto label=s==-1?"Private DSP module missing":s==-2?"Unsupported sample rate / initialization failed":s==-3?"DSP input or processing fault":s==2?(overload?"DSP active | OUTPUT > 0 dBFS since reset":"DSP active"):"DSP not prepared";
