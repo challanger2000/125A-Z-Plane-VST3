@@ -17,6 +17,7 @@ std::vector<Spec> expected(){
  for(int i=0;i<8;++i)s.push_back({"step"+juce::String(i),0,1,0,0});
  int d[]{32,96,64,32,96,64};for(int i=0;i<6;++i)s.push_back({"dyn"+juce::String(i),0,127,float(d[i]),1});
  int first[]{3,32,64,96,64};for(int i=0;i<6;++i)for(int j=0;j<5;++j)s.push_back({"designer"+juce::String(i)+"_"+juce::String(j),0,j==0?3.f:127.f,i==0?float(first[j]):0.f,1});
+ s.push_back({"input_gain",-96,12,0,0});s.push_back({"output_gain",-96,12,0,0});
  return s;
 }
 juce::RangedAudioParameter& parameter(juce::AudioProcessor& p,const juce::String& id){
@@ -44,13 +45,19 @@ void edit(juce::Slider& s,const juce::String& value,bool commit){
 void equal(float a,float b,const char* s){require(std::abs(a-b)<2e-5f,s);}
 }
 int main(){try{
- juce::ScopedJuceInitialiser_GUI gui;std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());require(bool(p)&&p->getParameters().size()==54,"54 parameters");
+ juce::ScopedJuceInitialiser_GUI gui;std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());require(bool(p)&&p->getParameters().size()==56,"56 parameters");
  p->setRateAndBufferSizeDetails(48000,64);p->prepareToPlay(48000,64);
- auto editor=std::unique_ptr<juce::AudioProcessorEditor>(p->createEditor());require(bool(editor),"editor");
+ auto editor=std::unique_ptr<juce::AudioProcessorEditor>(p->createEditor());require(bool(editor),"editor");require(editor->getWidth()==800&&editor->getHeight()==656,"compact initial size");
  editor->addToDesktop(juce::ComponentPeer::windowIsTemporary);editor->setVisible(true);
  auto* tabs=findType<juce::TabbedComponent>(*editor);require(tabs!=nullptr,"tabs");
  auto& filter=parameter(*p,"filter");auto& bypass=parameter(*p,"bypass");
  auto* combo=dynamic_cast<juce::ComboBox*>(find(*editor,"filter"));auto* button=dynamic_cast<juce::ToggleButton*>(find(*editor,"bypass"));require(combo&&button,"selector and bypass");
+ auto* prev=dynamic_cast<juce::Button*>(find(*editor,"filter_prev"));auto* next=dynamic_cast<juce::Button*>(find(*editor,"filter_next"));require(prev&&next&&combo->getNumItems()==56,"filter navigation");
+ require(!prev->isEnabled()&&next->isEnabled(),"initial boundary");
+ for(unsigned i=1;i<=55;++i){require(static_cast<juce::Component&>(*next).keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"next button");equal(plain(filter),float(i),"next filter mapping");}
+ refresh();require(!next->isEnabled()&&prev->isEnabled(),"upper boundary");
+ for(int i=54;i>=0;--i){require(static_cast<juce::Component&>(*prev).keyPressed(juce::KeyPress(juce::KeyPress::returnKey)),"prev button");equal(plain(filter),float(i),"previous filter mapping");}
+ refresh();require(!prev->isEnabled()&&next->isEnabled(),"lower boundary");
  for(unsigned i=1;i<=55;++i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::downKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
  for(int i=54;i>=0;--i){require(combo->keyPressed(juce::KeyPress(juce::KeyPress::upKey)),"filter key");equal(plain(filter),float(i),"filter mapping");}
  // Component exposes the public virtual keyboard callback. Dispatch still
@@ -73,14 +80,29 @@ int main(){try{
   s->setValue(alternate,juce::sendNotificationSync);s->mouseDoubleClick(mouse(*s,juce::ModifierKeys::leftButtonModifier,2));equal(plain(v),d.initial,"double-click reset");
   ++sliders;
  }
- require(sliders==52,"52 slider coverage");
+ require(sliders==54,"54 slider coverage");
  tabs->setCurrentTabIndex(0);set(filter,1);refresh();auto& morph=parameter(*p,"morph");auto& mix=parameter(*p,"mix");
  auto* s=dynamic_cast<juce::Slider*>(find(*editor,"morph"));require(s,"morph");
- edit(*s,"0.375",true);equal(plain(morph),.375f,"fresh text commit");
+ // Separate gain route with a discriminating synthetic transfer, then legacy migration.
+ auto& inputGain=parameter(*p,"input_gain");auto& outputGain=parameter(*p,"output_gain");
+ set(morph,.5f);set(mix,1);set(inputGain,-20);set(outputGain,-6);
+ juce::AudioBuffer<float> trimAudio(2,64);for(int i=0;i<64;++i){trimAudio.setSample(0,i,.25f);trimAudio.setSample(1,i,-.125f);}juce::MidiBuffer trimMidi;p->processBlock(trimAudio,trimMidi);
+ const float ig=float(std::pow(10.,double(plain(inputGain))/20.)),og=float(std::pow(10.,double(plain(outputGain))/20.));
+ const float expected=.75f*ig*ig*og;for(int i=0;i<64;++i){require(std::abs(trimAudio.getSample(0,i)-.25f*expected)<1.e-7f,"input/output route left");require(std::abs(trimAudio.getSample(1,i)+.125f*expected)<1.e-7f,"input/output route right");}
+ juce::MemoryBlock trimmed;p->getStateInformation(trimmed);auto legacyXml=juce::AudioProcessor::getXmlFromBinary(trimmed.getData(),int(trimmed.getSize()));require(bool(legacyXml),"trimmed XML");
+ auto legacy=juce::ValueTree::fromXml(*legacyXml);require(legacy.getNumChildren()==56,"new state count");
+ legacy.removeChild(55,nullptr);auto oneMissing=legacy.createXml();juce::MemoryBlock malformed;juce::AudioProcessor::copyXmlToBinary(*oneMissing,malformed);
+ p->setStateInformation(malformed.getData(),int(malformed.getSize()));juce::MemoryBlock afterBad;p->getStateInformation(afterBad);require(afterBad==trimmed,"partial legacy rejected");
+ legacy.removeChild(54,nullptr);auto legacyState=legacy.createXml();juce::MemoryBlock legacyBytes;juce::AudioProcessor::copyXmlToBinary(*legacyState,legacyBytes);
+ p->setStateInformation(legacyBytes.getData(),int(legacyBytes.getSize()));equal(plain(inputGain),0,"legacy input unity");equal(plain(outputGain),0,"legacy output unity");equal(plain(morph),.5f,"legacy morph");
+ p->setStateInformation(trimmed.getData(),int(trimmed.getSize()));equal(plain(inputGain),-20,"new input recall");equal(plain(outputGain),-6,"new output recall");
+ p->setStateInformation(legacyBytes.getData(),int(legacyBytes.getSize()));refresh();
+ require(s->getTextFromValue(.32)=="32 %","readable percent");
+ edit(*s,"37.5 %",true);equal(plain(morph),.375f,"fresh text commit");
  // Recall changes mix but deliberately keeps morph equal. No timer is
  // serviced between opening text, recall, and committing the old edit.
  set(mix,.5);juce::MemoryBlock recalled;p->getStateInformation(recalled);require(recalled.getSize()>9,"saved state");set(mix,1);refresh();
- edit(*s,"0.875",false);p->setStateInformation(recalled.getData(),int(recalled.getSize()));
+ edit(*s,"87.5 %",false);p->setStateInformation(recalled.getData(),int(recalled.getSize()));
  auto& l=label(*s);require(l.getCurrentTextEditor()!=nullptr,"same-value recall retains actual editor until commit");l.hideEditor(false);
  equal(plain(morph),.375f,"stale text rejected");equal(plain(mix),.5f,"recall mix");
  refresh();s->startedDragging();s->setValue(.625,juce::sendNotificationSync);equal(plain(morph),.625f,"fresh drag");
@@ -90,5 +112,5 @@ int main(){try{
  float gain=1.f-.5f*.5f*.375f;for(int i=0;i<64;++i){equal(audio.getSample(0,i),.25f*gain,"recall left PCM");equal(audio.getSample(1,i),-.125f*gain,"recall right PCM");}
  juce::MemoryBlock after;p->getStateInformation(after);require(after==recalled,"stale gestures altered saved state");
  editor->removeFromDesktop();editor.reset();p->releaseResources();
- std::cout<<"PASS actual JUCE 52 sliders range/default/write/Ctrl/double reset, 56 selector values, bypass, same-value text and drag recall, saved state and stereo PCM\n";return 0;
+ std::cout<<"PASS actual JUCE 54 sliders range/default/write/Ctrl/double reset, 56 selector values and nav buttons, compact size, gain route and legacy state, bypass, same-value text and drag recall, saved state and stereo PCM\n";return 0;
  }catch(const std::exception& e){std::cerr<<"FAIL GUI "<<e.what()<<"\n";return 1;}}

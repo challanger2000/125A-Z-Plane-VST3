@@ -6,6 +6,7 @@ struct ZPControls {
     float steps[8];
     int dynamic[6];
     int designer[6][5]; // type, A frequency, A resonance, B frequency, B resonance
+    float inputGain=1.f, outputGain=1.f; // linear wet-path trim; unity for legacy controls
 };
 struct ZPApi {
     unsigned version, size, stateBytes, alignment;
@@ -16,7 +17,7 @@ struct ZPApi {
 };
 using ZPGetApi = const ZPApi* (*)();
 static_assert(sizeof(unsigned)==4 && sizeof(int)==4 && sizeof(float)==4);
-inline constexpr unsigned zpVersion=1, zpStateCapacity=8192, zpAlignment=64;
+inline constexpr unsigned zpVersion=2, zpStateCapacity=8192, zpAlignment=64;
 
 // Negotiation contract; unsupported rates must be rejected during setup, not after activation.
 inline constexpr bool zpSupportedRate(double r) noexcept {

@@ -28,7 +28,7 @@ void run(const std::string& path,bool old,int mode){
  for(auto ci:fac.classInfos()){if(ci.category()!=kVstComponentControllerClass)continue;
  auto ctrl=fac.createInstance<IEditController>(ci.ID());ck(bool(ctrl)&&ctrl->initialize(&host)==kResultOk,"controller init");
  IConnectionPoint *a=nullptr,*b=nullptr;ck(c->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&a))==kResultOk&&a&&ctrl->queryInterface(IConnectionPoint::iid,reinterpret_cast<void**>(&b))==kResultOk&&b,"connection points");
- ck(a->connect(b)==kResultOk&&b->connect(a)==kResultOk,"connect");ck(ctrl->getParameterCount()==54,"controller count");
+ ck(a->connect(b)==kResultOk&&b->connect(a)==kResultOk,"connect");ck(ctrl->getParameterCount()==(old?54:56),"controller count");
  ck(c->activateBus(kAudio,kInput,0,true)==kResultOk&&c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
  ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=48000;setup.maxSamplesPerBlock=64;
  ck(proc->setupProcessing(setup)==kResultOk&&c->setActive(true)==kResultOk&&proc->setProcessing(true)==kResultOk,"start");

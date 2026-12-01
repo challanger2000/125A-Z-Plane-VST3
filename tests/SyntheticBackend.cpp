@@ -12,7 +12,9 @@ const char* name(unsigned i){
 int prep(void* s,double rate,const ZPControls*){if(!s||!std::isfinite(rate)||rate<=0)return 0;static_cast<State*>(s)->rate=rate;return 1;}
 int process(void* s,float* l,float* r,unsigned n,const ZPControls* p){
     if(!s||!l||!r||!p)return 0;
-    const float gain=p->filter?1.f-.5f*p->mix*p->morph:1.f;
+    float gain=p->filter?1.f-.5f*p->mix*p->morph:1.f;
+    // Distinct test-only sensitivity to input and output trim detects swapped ABI fields.
+    if(p->inputGain!=1.f||p->outputGain!=1.f){const float wet=(p->filter?1.f-.5f*p->morph:1.f)*p->inputGain*p->inputGain*p->outputGain;gain=(1.f-p->mix)+p->mix*wet;}
     for(unsigned i=0;i<n;++i){l[i]=std::isfinite(l[i])?l[i]*gain:0;r[i]=std::isfinite(r[i])?r[i]*gain:0;}return 1;
 }
 double response(const ZPControls* p,double,double){return p&&p->filter?1.-.5*p->mix*p->morph:1.;}
