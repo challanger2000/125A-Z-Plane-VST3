@@ -35,3 +35,9 @@ target_link_libraries(GuiOracle PRIVATE ZPlane juce::juce_recommended_config_fla
 target_include_directories(GuiOracle PRIVATE "${juce_SOURCE_DIR}/modules")
 target_compile_features(GuiOracle PRIVATE cxx_std_23)
 target_compile_definitions(GuiOracle PRIVATE JUCE_GLOBAL_MODULE_SETTINGS_INCLUDED=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 NOMINMAX WIN32_LEAN_AND_MEAN)
+
+# Deliberately swapped gain transport fixture, used only for a detecting negative.
+add_library(ZPlaneSwapGainFixture SHARED tests/SyntheticBackend.cpp)
+target_compile_features(ZPlaneSwapGainFixture PRIVATE cxx_std_20)
+target_compile_definitions(ZPlaneSwapGainFixture PRIVATE ZP_TEST_SWAP_GAINS=1)
+set_target_properties(ZPlaneSwapGainFixture PROPERTIES OUTPUT_NAME "ZPlaneSwappedGainEngine")

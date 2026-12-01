@@ -14,7 +14,14 @@ int process(void* s,float* l,float* r,unsigned n,const ZPControls* p){
     if(!s||!l||!r||!p)return 0;
     float gain=p->filter?1.f-.5f*p->mix*p->morph:1.f;
     // Distinct test-only sensitivity to input and output trim detects swapped ABI fields.
-    if(p->inputGain!=1.f||p->outputGain!=1.f){const float wet=(p->filter?1.f-.5f*p->morph:1.f)*p->inputGain*p->inputGain*p->outputGain;gain=(1.f-p->mix)+p->mix*wet;}
+    if(p->inputGain!=1.f||p->outputGain!=1.f){
+#if defined(ZP_TEST_SWAP_GAINS)
+        const float ig=p->outputGain,og=p->inputGain;
+#else
+        const float ig=p->inputGain,og=p->outputGain;
+#endif
+        const float wet=(p->filter?1.f-.5f*p->morph:1.f)*ig*ig*og;gain=(1.f-p->mix)+p->mix*wet;
+    }
     for(unsigned i=0;i<n;++i){l[i]=std::isfinite(l[i])?l[i]*gain:0;r[i]=std::isfinite(r[i])?r[i]*gain:0;}return 1;
 }
 double response(const ZPControls* p,double,double){return p&&p->filter?1.-.5*p->mix*p->morph:1.;}

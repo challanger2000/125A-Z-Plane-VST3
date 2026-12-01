@@ -1,0 +1,97 @@
+name: P028 consolidated Windows host and targeted QA
+on:
+  push:
+    branches: [develop/p003-juce-host]
+    paths: ['.github/workflows/p028-integration.yml']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build patched JUCE host and GUI fixtures
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --target ZPlane_VST3 ZPlaneSyntheticFixture ZPlaneSwapGainFixture GuiOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build native tools without private DSP or references
+        shell: pwsh
+        run: |
+          cmake -S tests/native -B oracle-build -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build oracle-build --config Release --target GainOracle PrivateOracle ModulationOracle StressOracle TimingOracle StopRecallOracle StateOracle RealtimeOracle RecallOracle OffsetOracle ControllerOracle FaultOracle RateRouteOracle --parallel 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage unchanged host-only artifact and run exported gain oracle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $fixture=Join-Path $PWD 'build/Release/ZPlaneEngine.dll'
+          $swap=Join-Path $PWD 'build/Release/ZPlaneSwappedGainEngine.dll'
+          $oracle=Join-Path $PWD 'oracle-build/Release/GainOracle.exe'
+          if (!$bundle -or !(Test-Path -LiteralPath $fixture) -or !(Test-Path -LiteralPath $swap) -or !(Test-Path -LiteralPath $oracle)) { throw 'Required inputs absent' }
+          New-Item -ItemType Directory -Force host-artifact,private-tools | Out-Null
+          Copy-Item -LiteralPath $bundle.FullName -Destination host-artifact -Recurse
+          'ABI 2 HOST ONLY. NO ORIGINAL DSP. NOT A RELEASE.' | Set-Content host-artifact/NOT-A-RELEASE.txt
+          $dest=Join-Path $bundle.FullName 'Contents/x86_64-win/ZPlaneEngine.dll'
+          Copy-Item -LiteralPath $fixture -Destination $dest -Force
+          & $oracle $bundle.FullName 2>&1 | Tee-Object gain-positive.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Gain positive failed' }
+          Copy-Item -LiteralPath $swap -Destination $dest -Force
+          try {
+            & $oracle $bundle.FullName 2>&1 | Tee-Object gain-negative.txt
+            if ($LASTEXITCODE -ne 1 -or !(Select-String -Path gain-negative.txt -SimpleMatch 'FAIL gain transport PCM')) { throw 'Swapped gain negative not detected' }
+          } finally {
+            Copy-Item -LiteralPath $fixture -Destination $dest -Force
+          }
+          & $oracle $bundle.FullName 2>&1 | Tee-Object gain-recheck.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Restored fixture failed' }
+          Copy-Item oracle-build/Release/*.exe private-tools/
+          Get-ChildItem host-artifact -Recurse -File | Get-FileHash -Algorithm SHA256 | Format-List | Out-File host-hashes.txt
+      - name: Actual JUCE GUI regression
+        shell: pwsh
+        run: |
+          & (Join-Path $PWD 'build/Release/GuiOracle.exe') 2>&1 | Tee-Object gui-results.txt
+          if ($LASTEXITCODE -ne 0) { throw 'GUI regression failed' }
+      - name: Synthetic dense native smoke and pinned tester
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $bundle=Get-ChildItem build -Recurse -Directory -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          & (Join-Path $PWD 'oracle-build/Release/StressOracle.exe') $bundle.FullName smoke 2>&1 | Tee-Object stress-smoke.txt
+          if ($LASTEXITCODE -ne 0 -or !(Select-String -Path stress-smoke.txt -Pattern 'PASS dense native host cases=495 callbacks=3960')) { throw 'Dense smoke failed' }
+          curl.exe -fL --retry 2 -o tester.zip 'https://github.com/challanger2000/125A-Plugin-Tester-Final/releases/download/v0.2.10/125A_Plugin_Tester_v0.2.10_Windows_x64_FINAL.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'Tester download failed' }
+          if ((Get-FileHash tester.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e5b152fa5b05140f5dfc883c7dd736f572ca50c13b78d90be7505ec6e13e83af') { throw 'Tester SHA mismatch' }
+          Expand-Archive tester.zip tester
+          $tester=Get-ChildItem tester -Recurse -File -Filter 125A_Plugin_Tester.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force reports | Out-Null
+          [Environment]::SetEnvironmentVariable('125A_PLUGIN_TESTER_REPORT_DIR',(Resolve-Path reports).Path,'Process')
+          $hostModule=Get-ChildItem $bundle.FullName -Recurse -File -Filter '125A Z-Plane.vst3' | Select-Object -First 1
+          $before=(Get-FileHash $hostModule.FullName -Algorithm SHA256).Hash
+          $proc=Start-Process -FilePath $tester.FullName -ArgumentList @('--portable-test',('"' + $bundle.FullName + '"')) -PassThru
+          if (!$proc.WaitForExit(720000)) { taskkill.exe /PID $proc.Id /T /F; throw 'Headless tester timed out' }
+          if ($proc.ExitCode -ne 0) { throw "Tester exit $($proc.ExitCode)" }
+          if ((Get-FileHash $hostModule.FullName -Algorithm SHA256).Hash -ne $before) { throw 'Tested module identity changed' }
+          python tools/verify_qa.py reports $bundle.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Strict report gate failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P028-HOST-AND-QA-NOT-A-RELEASE
+          path: |
+            host-artifact/
+            host-hashes.txt
+            private-tools/
+            gain-positive.txt
+            gain-negative.txt
+            gain-recheck.txt
+            gui-results.txt
+            stress-smoke.txt
+            reports/
+          if-no-files-found: warn
+          retention-days: 7

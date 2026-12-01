@@ -135,8 +135,9 @@ public:
             for(unsigned i=0;i<6;++i)p.dynamic[i]=int(get(16+i));
         if(!forAudio||p.filter==22)
             for(unsigned i=0;i<6;++i)for(unsigned j=0;j<5;++j)p.designer[i][j]=int(get(22+i*5+j));
-        p.inputGain=float(std::pow(10.,double(get(52))/20.));
-        p.outputGain=float(std::pow(10.,double(get(53))/20.));
+        const float inputDb=get(52),outputDb=get(53);
+        p.inputGain=inputDb==0.f?1.f:float(std::pow(10.,double(inputDb)/20.));
+        p.outputGain=outputDb==0.f?1.f:float(std::pow(10.,double(outputDb)/20.));
         return p;
     }
     void prepareToPlay(double rate,int)override{
