@@ -87,10 +87,11 @@ struct Instance{
  IPtr<IComponent> c;
  IAudioProcessor* proc=nullptr;
  std::vector<std::unique_ptr<Prepared>> blocks;
+ std::vector<std::array<ZPControls,64>> directControls;
  ~Instance(){if(proc){proc->setProcessing(false);c->setActive(false);proc->release();}if(c)c->terminate();}
 };
 uint64_t hashPCM(uint64_t h,float v){uint32_t x;std::memcpy(&x,&v,4);for(int i=0;i<4;++i){h^=(x>>(8*i))&255;h*=1099511628211ULL;}return h;}
-template<class M> uint64_t measure(const M& module,HostApplication& host,Direct& d,std::ostream& csv,double rate,const std::vector<unsigned>& filters,bool profile,bool paced,bool moderate,unsigned count){
+template<class M> uint64_t measure(const M& module,HostApplication& host,Direct& d,std::ostream& csv,double rate,const std::vector<unsigned>& filters,bool profile,bool paced,bool moderate,unsigned count,bool split=false){
  auto factory=module->getFactory();std::vector<std::unique_ptr<Instance>> instances;
  for(unsigned f:filters){
   auto inst=std::make_unique<Instance>();
@@ -105,12 +106,13 @@ template<class M> uint64_t measure(const M& module,HostApplication& host,Direct&
   check(load(*inst->c,encode(x)),"state");check(inst->c->activateBus(kAudio,kInput,0,true)==kResultOk&&inst->c->activateBus(kAudio,kOutput,0,true)==kResultOk,"bus");
   ProcessSetup setup{};setup.processMode=kRealtime;setup.symbolicSampleSize=kSample32;setup.sampleRate=rate;setup.maxSamplesPerBlock=64;
   check(inst->proc->setupProcessing(setup)==kResultOk&&inst->c->setActive(true)==kResultOk&&inst->proc->setProcessing(true)==kResultOk,"active");
-  std::mt19937 g(1234);inst->blocks.reserve(count);
+  std::mt19937 g(1234);inst->blocks.reserve(count);if(split)inst->directControls.resize(count);
   for(unsigned b=0;b<count;++b){
    auto v=std::make_unique<Prepared>(rate,b);
    for(unsigned i=0;i<64;++i){
     if(!moderate||i==0){p.morph=float(g()%1025)/1024;p.resonance=float(g()%1025)/1024;add(v->q,idFor("morph"),i,p.morph);add(v->q,idFor("res"),i,p.resonance);}
     v->l[i]=v->el[i]=(!moderate&&b>=32)?0:float(int(g()%2001)-1000)*.00001f;
+    if(split)inst->directControls[b][i]=p;
     check(d.a->process(st.data(),v->el.data()+i,v->er.data()+i,1,&p)!=0,"reference");
    }
    inst->blocks.push_back(std::move(v));
@@ -137,7 +139,7 @@ template<class M> uint64_t measure(const M& module,HostApplication& host,Direct&
  unsigned misses=0,periodMiss=0;double worstLate=0;
  for(unsigned b=0;b<count;++b){
   auto a=samples[b];wall.push_back(a.wall);cycle.push_back(double(a.cycles));misses+=a.wall>budget;periodMiss+=a.complete>budget;worstLate=std::max(worstLate,a.late);
-  csv<<(paced?(moderate?"paced-moderate":"paced-dense"):(profile?"profiled":"wall-only"))<<','<<rate<<','<<filters.front()<<','<<filters.size()<<','<<b<<','<<budget<<','<<a.wall<<','<<a.cycles<<','<<a.late<<','<<a.complete<<"\n";
+  csv<<(split?(moderate?"split-host-moderate":"split-host-dense"):(paced?(moderate?"paced-moderate":"paced-dense"):(profile?"profiled":"wall-only")))<<','<<rate<<','<<filters.front()<<','<<filters.size()<<','<<b<<','<<budget<<','<<a.wall<<','<<a.cycles<<','<<a.late<<','<<a.complete<<"\n";
   for(size_t j=0;j<instances.size();++j){
    check(statuses[b*instances.size()+j]==kResultOk,"process status");auto& v=*instances[j]->blocks[b];
    for(unsigned k=0;k<64;++k){check(std::isfinite(v.ol[k])&&v.orr[k]==0&&std::abs(v.ol[k])<=1,"finite stereo/isolation");
@@ -145,11 +147,37 @@ template<class M> uint64_t measure(const M& module,HostApplication& host,Direct&
   }
  }
  std::cout<<"CASE mode="<<(paced?(moderate?"paced-moderate":"paced-dense"):(profile?"profiled":"wall-only"))<<" rate="<<rate<<" filter="<<filters.front()<<" instances="<<filters.size()<<" blocks="<<count<<" budget_us="<<budget<<" mean_us="<<std::accumulate(wall.begin(),wall.end(),0.)/count<<" p95_us="<<quant(wall,.95)<<" p99_us="<<quant(wall,.99)<<" max_us="<<quant(wall,1)<<" callback_misses="<<misses<<" period_misses="<<periodMiss<<" max_late_us="<<worstLate<<" thread_total_us="<<double(cpu1-cpu0)/10<<" median_cycles="<<quant(cycle,.5)<<" p99_cycles="<<quant(cycle,.99)<<" max_cycles="<<quant(cycle,1)<<" peak="<<peak<<" max_error="<<error<<" hash="<<std::hex<<hash<<std::dec<<"\n";
+ if(split){
+  check(!paced&&profile&&instances.size()==4,"split mode contract");
+  // Host path includes real queues, wrappers, and DSP. Replay identical
+  // precomputed controls directly on freshly prepared states.
+  alignas(zpAlignment) std::array<State,4> aligned{};
+  for(unsigned j=0;j<4;++j){
+   auto p=fixture(filters[j]);if(moderate){p.lfoDepth=.15f;p.envDepth=.1f;p.stepDepth=.1f;for(int i=0;i<8;++i)p.steps[i]=std::stof(std::to_string(float(i)/7));}
+   check(d.a->prepare(aligned[j].data(),rate,&p)!=0,"split direct prepare");
+  }
+  std::vector<Sample> directTimes(count);std::vector<std::array<float,128>> directOut(size_t(count)*4);
+  auto directCpuStart=thread100ns();
+  for(unsigned b=0;b<count;++b){
+   auto c0=cycles();auto t=Clock::now();
+   for(unsigned j=0;j<4;++j){auto& v=*instances[j]->blocks[b];auto& dest=directOut[size_t(b)*4+j];
+    for(unsigned i=0;i<64;++i){dest[2*i]=v.l[i];dest[2*i+1]=v.r[i];check(d.a->process(aligned[j].data(),&dest[2*i],&dest[2*i+1],1,&instances[j]->directControls[b][i])!=0,"split direct process");}
+   }
+   auto end=Clock::now();auto c1=cycles();directTimes[b]={us(end-t),0.,us(end-t),c1-c0};
+  }
+  auto directCpuEnd=thread100ns();
+  std::vector<double> dw,dc;uint64_t directHash=14695981039346656037ULL;double maxDirectError=0.;unsigned directMiss=0;
+  for(unsigned b=0;b<count;++b){auto a=directTimes[b];dw.push_back(a.wall);dc.push_back(double(a.cycles));directMiss+=a.wall>budget;
+   csv<<(moderate?"split-direct-moderate":"split-direct-dense")<<','<<rate<<','<<filters.front()<<','<<filters.size()<<','<<b<<','<<budget<<','<<a.wall<<','<<a.cycles<<",0,"<<a.complete<<"\n";
+   for(unsigned j=0;j<4;++j){auto& v=*instances[j]->blocks[b];auto& dest=directOut[size_t(b)*4+j];for(unsigned i=0;i<64;++i){check(std::isfinite(dest[2*i])&&dest[2*i+1]==0.f,"split direct finite/isolation");double err=std::abs(double(dest[2*i])-v.el[i]);check(err<=2e-7+1e-5*std::abs(v.el[i]),"split direct replay mismatch");maxDirectError=std::max(maxDirectError,err);directHash=hashPCM(directHash,dest[2*i]);directHash=hashPCM(directHash,dest[2*i+1]);}}
+  }
+  std::cout<<"SPLIT rate="<<rate<<" mode="<<(moderate?"moderate":"dense")<<" groups="<<count<<" host_median_cycles="<<quant(cycle,.5)<<" direct_median_cycles="<<quant(dc,.5)<<" host_p99_cycles="<<quant(cycle,.99)<<" direct_p99_cycles="<<quant(dc,.99)<<" host_thread_us="<<double(cpu1-cpu0)/10<<" direct_thread_us="<<double(directCpuEnd-directCpuStart)/10<<" direct_wall_misses="<<directMiss<<" direct_max_error="<<maxDirectError<<" host_hash="<<std::hex<<hash<<" direct_hash="<<directHash<<std::dec<<"\n";
+ }
  return hash;
 }
 }
 int wmain(int argc,wchar_t**argv){try{
- check(argc==3||argc==4,"TimingOracle bundle csv [smoke]");bool smoke=argc==4;
+ check(argc==3||argc==4,"TimingOracle bundle csv [smoke|split]");const std::string mode=argc==4?std::filesystem::path(argv[3]).string():"full";check(mode=="full"||mode=="smoke"||mode=="split","unknown mode");bool smoke=mode=="smoke";
  std::cout<<std::setprecision(10);
  DWORD_PTR processMask=0,systemMask=0;check(GetProcessAffinityMask(GetCurrentProcess(),&processMask,&systemMask)!=0&&processMask,"affinity");
  DWORD_PTR chosen=1;while(chosen<=processMask/2)chosen*=2;check((chosen&processMask)!=0,"affinity bit");
@@ -158,6 +186,11 @@ int wmain(int argc,wchar_t**argv){try{
  std::filesystem::path bundle=std::filesystem::absolute(argv[1]);Direct d(bundle/L"Contents/x86_64-win/ZPlaneEngine.dll");
  std::string err;auto module=Module::create(utf8(bundle),err);check(bool(module),"VST3 open");HostApplication host;auto fac=module->getFactory();fac.setHostContext(&host);
  std::ofstream csv{std::filesystem::path(argv[2])};check(bool(csv),"csv output");csv<<std::setprecision(10)<<"mode,rate,filter,instances,block,budget_us,wall_us,thread_cycles,start_late_us,complete_us\n";
+ if(mode=="split"){
+  for(double rate:{48000.,96000.})for(bool moderate:{true,false})measure(module,host,d,csv,rate,{2,17,22,55},true,false,moderate,512,true);
+  csv.close();check(!csv.fail(),"csv close");SetThreadAffinityMask(GetCurrentThread(),previous);
+  std::cout<<"PASS split timing data complete 4 matched host/direct configurations, 4096 group records (measurement only; not deadline qualification or ASIO)"<<std::endl;return 0;
+ }
  unsigned cases=0;for(double rate:rates)for(unsigned f=1;f<=55;++f){if(smoke&&f!=2&&f!=22&&f!=55)continue;auto a=measure(module,host,d,csv,rate,{f},false,false,false,smoke?8:256);auto b=measure(module,host,d,csv,rate,{f},true,false,false,smoke?8:256);check(a==b,"profile instrumentation changed actual PCM");++cases;}
  for(double rate:{48000.,96000.})for(bool moderate:{true,false})measure(module,host,d,csv,rate,{2,17,22,55},true,true,moderate,smoke?16:512);
  csv.close();check(!csv.fail(),"csv close");SetThreadAffinityMask(GetCurrentThread(),previous);
