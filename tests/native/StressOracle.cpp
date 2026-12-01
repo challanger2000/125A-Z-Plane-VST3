@@ -75,7 +75,7 @@ void warm(Direct& d){
 }
 ParamID idFor(const char* s){uint32 h=0;while(*s)h=h*31+unsigned(*s++);return h&0x7fffffffu;}
 void add(ParameterChanges& q,ParamID id,int offset,double value){int32 ix=0,pt=0;auto* v=q.addParameterData(id,ix);check(v&&v->addPoint(offset,value,pt)==kResultOk,"queue");}
-std::vector<double> timings;uint64_t samples=0;double maxError=0,maxPeak=0;unsigned deadlineMisses=0;
+std::vector<double> timings;uint64_t samples=0;double maxError=0,maxPeak=0;unsigned deadlineMisses=0,denseOvers=0;
 template<class M> void dense(const M& module,HostApplication& host,Direct& d,double rate,unsigned f,bool smoke){
  auto factory=module->getFactory();for(auto info:factory.classInfos()){if(info.category()!=kVstAudioEffectClass)continue;
  auto c=factory.createInstance<IComponent>(info.ID());check(bool(c)&&c->initialize(&host)==kResultOk,"init");IAudioProcessor* proc=nullptr;check(c->queryInterface(IAudioProcessor::iid,reinterpret_cast<void**>(&proc))==kResultOk&&proc,"processor");
@@ -89,16 +89,16 @@ template<class M> void dense(const M& module,HostApplication& host,Direct& d,dou
   for(unsigned i=0;i<64;++i){p.morph=float(g()%1025)/1024;p.resonance=float(g()%1025)/1024;l[i]=el[i]=b<32?float(int(g()%2001)-1000)*.00001f:0;add(q,idFor("morph"),i,p.morph);add(q,idFor("res"),i,p.resonance);check(d.a->process(st.data(),el.data()+i,er.data()+i,1,&p)!=0,"direct dense process");}
   Sample32* in[]{l.data(),r.data()},*out[]{ol.data(),orr.data()};AudioBusBuffers ib{},ob{};ib.numChannels=ob.numChannels=2;ib.channelBuffers32=in;ob.channelBuffers32=out;ProcessData data{};data.processMode=kRealtime;data.symbolicSampleSize=kSample32;data.numSamples=64;data.numInputs=data.numOutputs=1;data.inputs=&ib;data.outputs=&ob;data.inputParameterChanges=&q;ctx.projectTimeSamples=b*64;data.processContext=&ctx;
   auto t=std::chrono::steady_clock::now();auto status=proc->process(data);double ratio=std::chrono::duration<double>(std::chrono::steady_clock::now()-t).count()*rate/64;timings.push_back(ratio);if(ratio>1)++deadlineMisses;check(status==kResultOk,"dense host callback");
-  for(unsigned i=0;i<64;++i){check(std::isfinite(ol[i])&&orr[i]==0&&std::abs(ol[i])<=1,"dense safety/isolation");double err=std::abs(double(ol[i])-el[i]);if(err>2e-7+1e-5*std::abs(el[i])){std::cerr<<"rate "<<rate<<" filter "<<f<<" block "<<b<<" sample "<<i<<" got "<<ol[i]<<" expected "<<el[i]<<std::endl;throw std::runtime_error("dense PCM mismatch");}maxError=std::max(maxError,err);maxPeak=std::max(maxPeak,std::abs(double(ol[i])));samples+=2;}
+  for(unsigned i=0;i<64;++i){check(std::isfinite(ol[i])&&orr[i]==0,"dense finite/isolation");if(std::abs(ol[i])>1)++denseOvers;double err=std::abs(double(ol[i])-el[i]);if(err>2e-7+1e-5*std::abs(el[i])){std::cerr<<"rate "<<rate<<" filter "<<f<<" block "<<b<<" sample "<<i<<" got "<<ol[i]<<" expected "<<el[i]<<std::endl;throw std::runtime_error("dense PCM mismatch");}maxError=std::max(maxError,err);maxPeak=std::max(maxPeak,std::abs(double(ol[i])));samples+=2;}
  }
  check(proc->setProcessing(false)==kResultOk&&c->setActive(false)==kResultOk,"stop");proc->release();check(c->terminate()==kResultOk,"terminate");return;
  }throw std::runtime_error("class");
 }
 }
 int wmain(int argc,wchar_t**argv){try{
- check(argc==2||argc==3,"StressOracle bundle [smoke]");bool smoke=argc==3;std::filesystem::path bundle=std::filesystem::absolute(argv[1]);Direct d(bundle/L"Contents/x86_64-win/ZPlaneEngine.dll");stress(d,smoke);pulses(d,smoke);warm(d);
+ check(argc==2||argc==3,"StressOracle bundle [smoke|remaining]");const std::string mode=argc==3?argv[2]:"full";check(mode=="full"||mode=="smoke"||mode=="remaining","unknown mode");bool smoke=mode=="smoke";std::filesystem::path bundle=std::filesystem::absolute(argv[1]);Direct d(bundle/L"Contents/x86_64-win/ZPlaneEngine.dll");if(mode=="remaining"){std::cout<<"DIAGNOSTIC ONLY: strict 1485-case stress omitted; prior headroom gate remains red, not waived"<<std::endl;}else stress(d,smoke);pulses(d,smoke);warm(d);
  std::string err;auto module=Module::create(utf8(bundle),err);check(bool(module),"VST3 open");HostApplication host;auto fac=module->getFactory();fac.setHostContext(&host);
  unsigned cases=0;for(double rate:rates)for(unsigned f=1;f<=55;++f){dense(module,host,d,rate,f,smoke);++cases;}
  std::sort(timings.begin(),timings.end());std::cout<<"PASS dense native host cases="<<cases<<" callbacks="<<timings.size()<<" compared stereo values="<<samples<<" max error="<<maxError<<" max peak="<<maxPeak<<std::endl;
- std::cout<<"UNPACED wall ratios p95="<<timings[timings.size()*95/100]<<" p99="<<timings[timings.size()*99/100]<<" max="<<timings.back()<<" deadline excursions="<<deadlineMisses<<" (not physical ASIO)"<<std::endl;return 0;
+ std::cout<<"UNPACED wall ratios p95="<<timings[timings.size()*95/100]<<" p99="<<timings[timings.size()*99/100]<<" max="<<timings.back()<<" deadline excursions="<<deadlineMisses<<" (not physical ASIO)"<<std::endl;if(denseOvers){std::cout<<"FAIL dense headroom scalar samples above 1 FS="<<denseOvers<<std::endl;return 1;}std::cout<<"PASS dense headroom scalar samples above 1 FS=0"<<std::endl;return 0;
  }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<std::endl;return 1;}}
